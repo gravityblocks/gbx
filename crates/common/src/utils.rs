@@ -107,7 +107,7 @@ pub fn load_config<T: DeserializeOwned>(path: &str) -> T {
 }
 
 /// Parses TOML, rejecting fields that are not part of the config.
-fn parse_strict<T: DeserializeOwned>(raw: &str) -> anyhow::Result<T> {
+pub fn parse_strict<T: DeserializeOwned>(raw: &str) -> anyhow::Result<T> {
     let deserializer = toml::Deserializer::parse(raw)?;
     let mut unknown = Vec::new();
     let mut track = |path: serde_ignored::Path| unknown.push(path.to_string());

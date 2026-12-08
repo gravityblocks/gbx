@@ -97,7 +97,9 @@ pub(crate) enum PendingAuth {
 pub(crate) struct Connectors {
     pub(crate) group: Group,
     pub(crate) flow_group: Group,
-    pub(crate) infos: Box<[ConnectorInfo]>,
+    /// By connector index. Validators added live go at the end: stored
+    /// orders name the index.
+    pub(crate) infos: Vec<ConnectorInfo>,
     pub(crate) identity_to_info: FxHashMap<Address, usize>,
     /// Sockets still logging in, and since when they are in their step.
     pending_auth: FxHashMap<Token, (Instant, PendingAuth)>,
@@ -127,36 +129,11 @@ impl Connectors {
         shred_retransmit_receivers: &[SocketAddr],
         control_rx: rtrb::Consumer<ControlMessage>,
     ) -> Self {
-        let mut identity_to_info =
-            FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher);
-        let infos = configs
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                assert!(
-                    identity_to_info.insert(c.identity, idx).is_none(),
-                    "duplicate connector identity: {}",
-                    c.identity
-                );
-                ConnectorInfo {
-                    expected_identity: c.identity,
-                    serialized_info: Vec::with_capacity(1024),
-                    token: None,
-                    flow_token: None,
-                    peer_addr: None,
-                    pending_ping: None,
-                    rtt_metric: CONNECTOR_RTT_US.with_label_values(&[&c.identity.to_string()]),
-                    disable_preconfs: c.disable_preconfs,
-                    graph_increments: c.graph_increments,
-                    chain: None,
-                }
-            })
-            .collect();
-        Self {
+        let mut connectors = Self {
             group,
             flow_group,
-            infos,
-            identity_to_info,
+            infos: Vec::with_capacity(configs.len()),
+            identity_to_info: FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher),
             pending_auth: FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher),
             token_to_info: FxHashMap::with_capacity_and_hasher(configs.len(), FxBuildHasher),
             shred_receiver_frames: [
@@ -173,7 +150,35 @@ impl Connectors {
             shred_receivers_due: Vec::with_capacity(configs.len()),
             to_send: Vec::with_capacity(configs.len()),
             to_disconnect: Vec::with_capacity(configs.len()),
+        };
+        for config in configs {
+            connectors.add(config);
         }
+        connectors
+    }
+
+    /// The new connector's index.
+    pub(crate) fn add(&mut self, c: &ConnectorConfig) -> usize {
+        let idx = self.infos.len();
+        assert!(u16::try_from(idx).is_ok(), "connector index fits u16");
+        assert!(
+            self.identity_to_info.insert(c.identity, idx).is_none(),
+            "duplicate connector identity: {}",
+            c.identity
+        );
+        self.infos.push(ConnectorInfo {
+            expected_identity: c.identity,
+            serialized_info: Vec::with_capacity(1024),
+            token: None,
+            flow_token: None,
+            peer_addr: None,
+            pending_ping: None,
+            rtt_metric: CONNECTOR_RTT_US.with_label_values(&[&c.identity.to_string()]),
+            disable_preconfs: c.disable_preconfs,
+            graph_increments: c.graph_increments,
+            chain: None,
+        });
+        idx
     }
 
     /// Login timeouts, admin requests and pings.

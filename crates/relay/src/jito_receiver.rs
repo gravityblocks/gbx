@@ -35,7 +35,6 @@ use tracing::{info, warn};
 
 use crate::{
     block_engine::proto::{Malformed, bytes, fields, put_bytes, put_uint, string, varint},
-    config::ConnectorConfig,
     connectors::Connectors,
     network::State,
     orders::Order,
@@ -124,7 +123,7 @@ pub(crate) struct StreamMessage<'a> {
 pub(crate) struct JitoReceiver {
     tls: Arc<ClientConfig>,
     engines: Box<[BlockEngine]>,
-    validators: Box<[Validator]>,
+    validators: Vec<Validator>,
     calls: FxHashMap<Call, CallOwner>,
     /// Calls to cancel: the other stream of a subscription that ended.
     to_cancel: Vec<Call>,
@@ -136,14 +135,17 @@ pub(crate) struct JitoReceiver {
 }
 
 impl JitoReceiver {
-    pub(crate) fn new(hosts: &[String], connectors: &[ConnectorConfig]) -> Option<Self> {
-        let validators: Box<[Validator]> = connectors
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.use_jito_receiver)
-            .map(|(connector, c)| Validator {
+    /// `opted_in`: each validator's connector index and identity. None if
+    /// there are none.
+    pub(crate) fn new(
+        hosts: &[String],
+        opted_in: impl IntoIterator<Item = (usize, Address)>,
+    ) -> Option<Self> {
+        let validators: Vec<Validator> = opted_in
+            .into_iter()
+            .map(|(connector, identity)| Validator {
                 connector,
-                identity: c.identity,
+                identity,
                 session: None,
                 logins: hosts.iter().map(|_| Login::new()).collect(),
             })
@@ -189,6 +191,11 @@ impl JitoReceiver {
             scan: Repeater::every(Duration::from_millis(10)),
             request: Vec::with_capacity(256),
         })
+    }
+
+    pub(crate) fn add(&mut self, connector: usize, identity: Address) {
+        let logins = self.engines.iter().map(|_| Login::new()).collect();
+        self.validators.push(Validator { connector, identity, session: None, logins });
     }
 
     pub(crate) fn tick(

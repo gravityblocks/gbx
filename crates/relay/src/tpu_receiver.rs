@@ -56,8 +56,11 @@ struct Receiver {
     flow_since: Instant,
     /// The flow's state once it has held for `ADVERTISE_GRACE`.
     advertised: bool,
+    /// Its last `TpuAddrs`, resolved again when a validator is added: it may
+    /// list validators added there first.
+    listed: Vec<(Address, SocketAddr)>,
     /// By connector index.
-    tpu_addrs: Box<[Option<SocketAddr>]>,
+    tpu_addrs: Vec<Option<SocketAddr>>,
 }
 
 struct Validator {
@@ -77,7 +80,7 @@ pub(crate) struct TpuReceivers {
     flow_group: Group,
     receivers: Box<[Receiver]>,
     /// By connector index.
-    validators: Box<[Validator]>,
+    validators: Vec<Validator>,
     validator_idx: FxHashMap<Address, usize>,
     /// The receivers are due the validators routed here.
     routes_due: bool,
@@ -118,39 +121,45 @@ impl TpuReceivers {
                     flow: None,
                     flow_since: now,
                     advertised: false,
-                    tpu_addrs: vec![None; connectors.len()].into(),
+                    listed: Vec::new(),
+                    tpu_addrs: Vec::with_capacity(connectors.len()),
                 }
             })
             .collect();
-        let validators = connectors
-            .iter()
-            .map(|c| {
-                let home = c.tpu_receiver.as_ref().map(|tpu| &tpu.home);
-                let first = configs.iter().position(|r| Some(&r.id) == home);
-                let rest = (0..configs.len()).filter(|&idx| Some(idx) != first);
-                Validator {
-                    identity: c.identity,
-                    opted_in: c.tpu_receiver.is_some(),
-                    receivers: first.into_iter().chain(rest).collect(),
-                    last_progress: now,
-                    tpu_routed_here: false,
-                }
-            })
-            .collect();
-        Self {
+        let mut receivers = Self {
             group,
             flow_group,
             receivers,
-            validators,
-            validator_idx: connectors
-                .iter()
-                .enumerate()
-                .map(|(idx, c)| (c.identity, idx))
-                .collect(),
+            validators: Vec::with_capacity(connectors.len()),
+            validator_idx: FxHashMap::default(),
             routes_due: false,
             routed: Vec::with_capacity(connectors.len()),
             tpu_addrs_due: Vec::with_capacity(connectors.len()),
             scan: Repeater::every(Duration::from_millis(100)),
+        };
+        for (idx, c) in connectors.iter().enumerate() {
+            receivers.add(idx, c);
+        }
+        receivers
+    }
+
+    /// `idx` is the next connector index.
+    pub(crate) fn add(&mut self, idx: usize, c: &ConnectorConfig) {
+        debug_assert_eq!(idx, self.validators.len(), "connectors are added in index order");
+        let home = c.tpu_receiver.as_ref().map(|tpu| &tpu.home);
+        let first = self.receivers.iter().position(|r| Some(&r.id) == home);
+        let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
+        self.validators.push(Validator {
+            identity: c.identity,
+            opted_in: c.tpu_receiver.is_some(),
+            receivers: first.into_iter().chain(rest).collect(),
+            last_progress: Instant::now(),
+            tpu_routed_here: false,
+        });
+        self.validator_idx.insert(c.identity, idx);
+        for receiver in &mut self.receivers {
+            let addr = receiver.listed.iter().find(|(identity, _)| *identity == c.identity);
+            receiver.tpu_addrs.push(addr.map(|&(_, addr)| addr));
         }
     }
 
@@ -332,13 +341,14 @@ impl TpuReceivers {
                 };
                 info!(id = receiver.id, validators = list.len(), "TPU receiver addresses");
                 receiver.tpu_addrs.fill(None);
-                for (identity, addr) in list {
+                for &(identity, addr) in &list {
                     // The receiver lists the registry's validators, and may
                     // have read a newer one.
                     if let Some(&idx) = self.validator_idx.get(&identity) {
                         receiver.tpu_addrs[idx] = Some(addr);
                     }
                 }
+                receiver.listed = list;
                 self.tpu_addrs_changed();
             }
             NetworkEvent::Accepted { .. } => {

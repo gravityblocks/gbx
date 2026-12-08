@@ -13,6 +13,7 @@ use gbx_relay::{
     metrics,
     network::NetworkTile,
     order_store::{ORDER_STORE_CAPACITY, OrderStore},
+    registry,
     spine::RelaySpine,
 };
 use tracing::{info, warn};
@@ -50,6 +51,8 @@ fn main() {
     }
 
     let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
+    let (added_tx, added_rx) = rtrb::RingBuffer::new(4);
+    registry::watch_config(&config, added_tx);
     if config.block_engine.is_some() {
         sync_migrations(&config);
     } else {
@@ -81,7 +84,7 @@ fn main() {
         }
 
         attach_tile(
-            NetworkTile::new(&config, rpc_endpoint, control_rx, order_store),
+            NetworkTile::new(&config, rpc_endpoint, control_rx, added_rx, order_store),
             spine,
             TileConfig::new(config.network_core, Some(ThreadNiceness::High)),
         );

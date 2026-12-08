@@ -35,6 +35,9 @@ shredstream_addr = "127.0.0.1:9001"
 # Optional Discord or Slack webhook for panic alerts.
 # webhook_url = "https://discord.com/api/webhooks/<id>/<token>"
 
+# The validator registry. The relay checks it every 5 s: a validator a valid
+# new version adds joins at once, and other changes apply at restart. An
+# invalid version is logged and ignored, but fails the next start.
 validators_path = "validators.example.toml"
 
 [block_engine]
