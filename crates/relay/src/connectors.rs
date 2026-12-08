@@ -160,7 +160,6 @@ impl Connectors {
     /// The new connector's index.
     pub(crate) fn add(&mut self, c: &ConnectorConfig) -> usize {
         let idx = self.infos.len();
-        assert!(u16::try_from(idx).is_ok(), "connector index fits u16");
         assert!(
             self.identity_to_info.insert(c.identity, idx).is_none(),
             "duplicate connector identity: {}",

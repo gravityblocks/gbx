@@ -87,11 +87,7 @@ impl NetworkTile {
             .then(|| TpuReceivers::new(&mut net, &config.tpu_receivers, &config.connectors));
         let jito_client = GrpcClient::new(&mut net, GrpcClientConfig::default())
             .expect("default gRPC client config is valid");
-        let opted_in = config.connectors.iter().enumerate().filter(|(_, c)| c.use_jito_receiver);
-        let jito_receiver = JitoReceiver::new(
-            &config.jito_block_engines,
-            opted_in.map(|(idx, c)| (idx, c.identity)),
-        );
+        let jito_receiver = JitoReceiver::new(&config.jito_block_engines, &config.connectors);
         let builder_group = net.add_group(TcpGroupConfig {
             name: "builders",
             socket_buf_size: Some(64 * 1024 * 1024),
@@ -129,7 +125,6 @@ impl NetworkTile {
             builders: Builders::new(&mut net, builder_group, &config.builders),
             tpu_receiver,
             jito_receiver,
-            jito_block_engines: config.jito_block_engines.clone(),
             added_rx,
             sequencer: Sequencer::new(
                 &config.connectors,
@@ -161,7 +156,6 @@ pub(crate) struct State {
     pub(crate) builders: Builders,
     pub(crate) tpu_receiver: Option<TpuReceivers>,
     pub(crate) jito_receiver: Option<JitoReceiver>,
-    pub(crate) jito_block_engines: Vec<String>,
     /// Validators the registry watcher added.
     added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
     pub(crate) sequencer: Sequencer,

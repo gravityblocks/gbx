@@ -52,7 +52,9 @@ fn main() {
 
     let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
     let (added_tx, added_rx) = rtrb::RingBuffer::new(4);
-    registry::watch_config(&config, added_tx);
+    let (engine_added_tx, engine_added_rx) = rtrb::RingBuffer::new(4);
+    let engine_added_tx = config.block_engine.is_some().then_some(engine_added_tx);
+    registry::watch_config(&config, added_tx, engine_added_tx);
     if config.block_engine.is_some() {
         sync_migrations(&config);
     } else {
@@ -77,7 +79,7 @@ fn main() {
 
         if let Some(engine) = config.block_engine.as_ref() {
             attach_tile(
-                GrpcTile::new(&config, order_store.reader()),
+                GrpcTile::new(&config, order_store.reader(), engine_added_rx),
                 spine,
                 TileConfig::new(engine.core, Some(ThreadNiceness::High)),
             );

@@ -35,6 +35,7 @@ use tracing::{info, warn};
 
 use crate::{
     block_engine::proto::{Malformed, bytes, fields, put_bytes, put_uint, string, varint},
+    config::ConnectorConfig,
     connectors::Connectors,
     network::State,
     orders::Order,
@@ -135,24 +136,23 @@ pub(crate) struct JitoReceiver {
 }
 
 impl JitoReceiver {
-    /// `opted_in`: each validator's connector index and identity. None if
-    /// there are none.
-    pub(crate) fn new(
-        hosts: &[String],
-        opted_in: impl IntoIterator<Item = (usize, Address)>,
-    ) -> Option<Self> {
-        let validators: Vec<Validator> = opted_in
-            .into_iter()
-            .map(|(connector, identity)| Validator {
+    /// None without block engines. With no opted-in validator it stays idle
+    /// until one is added.
+    pub(crate) fn new(hosts: &[String], connectors: &[ConnectorConfig]) -> Option<Self> {
+        if hosts.is_empty() {
+            return None;
+        }
+        let validators: Vec<Validator> = connectors
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.use_jito_receiver)
+            .map(|(connector, c)| Validator {
                 connector,
-                identity,
+                identity: c.identity,
                 session: None,
                 logins: hosts.iter().map(|_| Login::new()).collect(),
             })
             .collect();
-        if validators.is_empty() {
-            return None;
-        }
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         let mut tls = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -205,7 +205,8 @@ impl JitoReceiver {
         connectors: &mut Connectors,
         sequencer: &Sequencer,
     ) {
-        if !self.scan.fired_at(now) {
+        // Unresolved, the block engines are never dialed.
+        if !self.scan.fired_at(now) || self.validators.is_empty() {
             return;
         }
         self.resolve(now);

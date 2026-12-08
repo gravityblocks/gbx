@@ -137,15 +137,15 @@ impl TpuReceivers {
             tpu_addrs_due: Vec::with_capacity(connectors.len()),
             scan: Repeater::every(Duration::from_millis(100)),
         };
-        for (idx, c) in connectors.iter().enumerate() {
-            receivers.add(idx, c);
+        for c in connectors {
+            receivers.add(c);
         }
         receivers
     }
 
-    /// `idx` is the next connector index.
-    pub(crate) fn add(&mut self, idx: usize, c: &ConnectorConfig) {
-        debug_assert_eq!(idx, self.validators.len(), "connectors are added in index order");
+    /// Connectors are added in index order.
+    pub(crate) fn add(&mut self, c: &ConnectorConfig) {
+        let idx = self.validators.len();
         let home = c.tpu_receiver.as_ref().map(|tpu| &tpu.home);
         let first = self.receivers.iter().position(|r| Some(&r.id) == home);
         let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
