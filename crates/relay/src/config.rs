@@ -292,9 +292,8 @@ pub(crate) struct ValidatorTpuReceiver {
     pub(crate) port_index: u16,
     /// The receiver `id` to advertise while it is up.
     pub(crate) home: String,
-    /// False: the relay never sends the connector the receiver's address, and
-    /// the validator advertises its own TPU, such as a TPU mux that forwards
-    /// to the receiver. Its transactions there still route here.
+    /// False: the relay never sends the connector the receiver's address, so
+    /// the connector always uses the address set in its config.
     #[serde(default = "default_advertise")]
     pub(crate) advertise: bool,
 }
