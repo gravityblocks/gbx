@@ -292,6 +292,10 @@ pub(crate) struct ValidatorTpuReceiver {
     pub(crate) port_index: u16,
     /// The receiver `id` to advertise while it is up.
     pub(crate) home: String,
+    /// Sent to the connector in place of the chosen receiver's address, such
+    /// as a TPU mux the validator runs in front of the receiver.
+    #[serde(default)]
+    pub(crate) advertise_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

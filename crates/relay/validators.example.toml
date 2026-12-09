@@ -29,3 +29,6 @@ jito_tip_weight_bps = 10000
 # port_index = 0
 # The others follow in their order while it is down.
 # home = "tpu-1"
+# Sent instead of the receiver's address while a receiver is up, such as the
+# validator's own TPU mux that forwards to the receiver.
+# advertise_addr = "203.0.113.7:8000"
