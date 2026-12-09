@@ -65,7 +65,6 @@ struct Validator {
     opted_in: bool,
     /// The receivers to advertise, first choice first.
     receivers: Box<[usize]>,
-    advertise_addr: Option<SocketAddr>,
     last_progress: Instant,
     tpu_routed_here: bool,
 }
@@ -131,9 +130,8 @@ impl TpuReceivers {
                 let rest = (0..configs.len()).filter(|&idx| Some(idx) != first);
                 Validator {
                     identity: c.identity,
-                    opted_in: c.tpu_receiver.is_some(),
+                    opted_in: c.tpu_receiver.as_ref().is_some_and(|tpu| tpu.advertise),
                     receivers: first.into_iter().chain(rest).collect(),
-                    advertise_addr: c.tpu_receiver.as_ref().and_then(|tpu| tpu.advertise_addr),
                     last_progress: now,
                     tpu_routed_here: false,
                 }
@@ -236,12 +234,10 @@ impl TpuReceivers {
             }
         }
         for idx in self.tpu_addrs_due.drain(..) {
-            let validator = &self.validators[idx];
-            let tpu_addr = validator.receivers.iter().find_map(|&receiver| {
+            let tpu_addr = self.validators[idx].receivers.iter().find_map(|&receiver| {
                 let receiver = &self.receivers[receiver];
                 receiver.tpu_addrs[idx].filter(|_| receiver.advertised)
             });
-            let tpu_addr = tpu_addr.map(|addr| validator.advertise_addr.unwrap_or(addr));
             connectors.queue_to(idx, RelayToConnector::TpuAddress(tpu_addr));
         }
     }
