@@ -62,7 +62,7 @@ struct Receiver {
 
 struct Validator {
     identity: Address,
-    /// Its connector is sent a receiver's address to advertise.
+    /// The relay sends its connector a receiver's address to advertise.
     advertise: bool,
     /// The receivers to advertise, first choice first.
     receivers: Box<[usize]>,
