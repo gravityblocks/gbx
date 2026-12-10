@@ -10,7 +10,7 @@ use gbx_types::{
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
-use solana_keypair::{Keypair, read_keypair_file};
+use solana_keypair::Keypair;
 use solana_message::{VersionedMessage, v1};
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
@@ -62,8 +62,8 @@ pub(crate) struct MarketTicker {
 
 impl MarketTicker {
     pub(crate) fn load(config: &MarketTickConfig) -> eyre::Result<Self> {
-        let keypair = read_keypair_file(&config.keypair_path).map_err(|error| {
-            eyre::eyre!("failed to load {}: {error}", config.keypair_path.display())
+        let keypair = crate::vault::read_keypair_path(&config.keypair_path).map_err(|error| {
+            eyre::eyre!("failed to load {}: {error:#}", config.keypair_path.display())
         })?;
         Ok(Self::new(keypair))
     }
