@@ -1,0 +1,4 @@
+GBX includes code derived from the following projects, each under the Apache License, Version 2.0:
+
+- jito-solana (https://github.com/jito-foundation/jito-solana): the tip management in crates/connector/src/bundle/tip_manager.rs, tip_payment.rs and tip_distribution.rs.
+- mev-protos (https://github.com/jito-labs/mev-protos): the protobuf definitions in crates/connector/mev-protos and crates/protos/protos.

@@ -1,0 +1,52 @@
+[package]
+edition.workspace = true
+name = "gbx-relay"
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+axum.workspace = true
+clickhouse.workspace = true
+const-hex.workspace = true
+crossbeam-utils.workspace = true
+eyre.workspace = true
+flux.workspace = true
+flux-clickhouse.workspace = true
+flux-dns.workspace = true
+flux-network = { workspace = true, features = ["tls"] }
+gbx-common.workspace = true
+gbx-types.workspace = true
+http.workspace = true
+include_dir.workspace = true
+libc.workspace = true
+prometheus.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["charset", "http2", "rustls-tls"] }
+ring.workspace = true
+rtrb.workspace = true
+rustc-hash.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde-big-array.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+solana-address = { workspace = true, features = ["decode", "wincode"] }
+solana-commitment-config.workspace = true
+solana-instruction.workspace = true
+solana-keypair.workspace = true
+solana-message.workspace = true
+solana-rpc-client.workspace = true
+solana-signature = { workspace = true, features = ["verify"] }
+solana-signer.workspace = true
+solana-transaction = { workspace = true, features = ["wincode"] }
+thiserror.workspace = true
+tikv-jemallocator.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+wincode.workspace = true
+
+[lints]
+workspace = true

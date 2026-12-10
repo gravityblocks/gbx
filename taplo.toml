@@ -1,0 +1,14 @@
+[formatting]
+array_auto_collapse = false
+array_auto_expand = false
+column_width = 120
+compact_entries = false
+indent_string = "    "
+reorder_arrays = false
+reorder_inline_tables = true
+reorder_keys = true
+
+[[rule]]
+include = ["**/config.example.toml"]
+[rule.formatting]
+reorder_keys = false

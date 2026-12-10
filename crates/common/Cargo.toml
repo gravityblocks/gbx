@@ -1,0 +1,33 @@
+[package]
+edition.workspace = true
+name = "gbx-common"
+version = "0.1.0"
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+flux.workspace = true
+prometheus.workspace = true
+dotenvy.workspace = true
+reqwest = { workspace = true, features = ["blocking", "charset", "http2", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_ignored.workspace = true
+serde_path_to_error.workspace = true
+solana-commitment-config.workspace = true
+solana-rpc-client.workspace = true
+solana-rpc-client-api.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+backtrace.workspace = true
+
+[lints]
+workspace = true

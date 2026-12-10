@@ -1,0 +1,69 @@
+// Modified for GBX from searcher.proto in https://github.com/jito-labs/mev-protos.
+
+syntax = "proto3";
+
+package searcher;
+
+import "bundle.proto";
+import "packet.proto";
+import "shared.proto";
+import "google/protobuf/timestamp.proto";
+
+message MempoolSubscription {
+  reserved 1;
+  reserved 2;
+  reserved "program_v0_sub";
+  reserved "wla_v0_sub";
+
+  reserved 10;
+  reserved "regions";
+}
+
+message PendingTxNotification {
+  reserved 1;
+  reserved 2;
+  reserved "server_side_ts";
+  reserved "expiration_time";
+
+  repeated packet.Packet transactions = 3;
+  // 32-byte identity of the connector that sent these transactions
+  bytes identity_address = 4;
+}
+
+message BundleSubscription {}
+
+message AuctionSubscription {}
+
+message AuctionEvent {
+  shared.Header header = 1;
+  // 32-byte identity of the slot's leader
+  bytes identity_address = 2;
+  uint64 slot = 3;
+  oneof event {
+    NewSlot new_slot = 4;
+    RoundOpened round_opened = 5;
+  }
+}
+
+// The slot started: the previous slot's last shred, or the slot's first
+// shred, was seen
+message NewSlot {
+  // GBX runs an auction for this slot
+  bool gbx = 1;
+}
+
+// A round of the slot's auction opens, and the previous one closes. Round 0
+// may open before NewSlot
+message RoundOpened {
+  uint32 index_in_slot = 1;
+  // When the round is expected to close
+  google.protobuf.Timestamp deadline = 2;
+}
+
+service SearcherService {
+  rpc SubscribeMempool(MempoolSubscription) returns (stream PendingTxNotification) {}
+  // Transaction signatures are zeroed before bundles are emitted
+  rpc SubscribeBundles(BundleSubscription) returns (stream bundle.JitoBundle) {}
+  // Every slot's start, and the auction rounds of GBX slots
+  rpc SubscribeAuctions(AuctionSubscription) returns (stream AuctionEvent) {}
+}

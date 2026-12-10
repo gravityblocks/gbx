@@ -1,0 +1,68 @@
+name: "[Release] Cut tag"
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: "Binary to release, at the version in its Cargo.toml"
+        required: true
+        type: choice
+        options:
+          - relay
+          - connector
+      commit:
+        description: "Commit SHA to release (leave empty for HEAD)"
+        required: false
+        default: ""
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    name: Cut next tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target commit
+        id: resolve
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          TARGET=$(git rev-parse --verify --end-of-options "${RELEASE_COMMIT:-HEAD}^{commit}")
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+
+      - name: Read release tag from target manifest
+        id: calc-next
+        env:
+          CRATE: ${{ inputs.crate }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+        run: |
+          NEXT_TAG=$(python3 .github/scripts/release-tag.py "$CRATE" "$TARGET")
+          echo "next_tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $NEXT_TAG (at $TARGET)"
+
+      - name: Create and push tag
+        env:
+          TAG: ${{ steps.calc-next.outputs.next_tag }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git tag "$TAG" "$TARGET"
+          git push origin "$TAG"
+
+      - name: Create draft GitHub Release
+        if: ${{ inputs.crate == 'connector' && !contains(steps.calc-next.outputs.next_tag, '-alpha.') && !contains(steps.calc-next.outputs.next_tag, '-beta.') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.calc-next.outputs.next_tag }}
+        run: gh release create "$TAG" --verify-tag --draft --generate-notes

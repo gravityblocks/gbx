@@ -1,0 +1,31 @@
+# Optional: TPU receivers shared by a group of relays. Every relay connects to each, over TCP
+# and UDP, and tells it the validators active here; a receiver sends a
+# validator's transactions to the relay it is active at.
+# [[tpu_receivers]]
+# id = "tpu-1"
+# addr = "10.0.0.2:12001"
+
+[[validators]]
+identity = "So11111111111111111111111111111111111111112"
+round_duration_ms = 50
+# Rounds of each leader window's first slot, which Alpenglow shortens.
+# Unset uses round_duration_ms.
+# first_slot_round_duration_ms = 40
+jito_tip_weight_bps = 10000
+# Don't preconfirm this leader's mini-blocks.
+# disable_preconfs = true
+# Link this leader's graphs so its connector can run them alongside earlier ones.
+# graph_increments = true
+# Subscribe to jito_block_engines as this validator while it is active here.
+# The connector signs the logins and drops its own subscriptions meanwhile;
+# it needs a version that knows these messages.
+# use_jito_receiver = true
+# Advertise a TPU receiver as this validator's TPU and TPU-forwards; the
+# connector needs public_tpu_addr and public_tpu_forwards_addr.
+# [validators.tpu_receiver]
+# Never reuse a port index: senders cache the address, so another validator
+# on it would be attributed their transactions. A freed index is safe only
+# once no sender has used it for a day.
+# port_index = 0
+# The others follow in their order while it is down.
+# home = "tpu-1"

@@ -1,0 +1,89 @@
+instance_id = "RELAY_LOCAL"
+network_core = 1
+data_gatherer_core = 2
+# Solana JSON-RPC endpoint, for the leader schedule.
+rpc_url = "https://rpc.example.com"
+# Optional: sent as the `api-key` query parameter; `env:NAME` reads it from
+# the environment variable NAME.
+rpc_api_key = "env:RPC_API_KEY"
+# The admin and metrics servers listen here. Set this to an IP address on a
+# trusted network interface.
+admin_listen_ip = "127.0.0.1"
+admin_port = 9093
+
+# TCP and reliable UDP address for connectors. Allow both transports on this port.
+# TCP accepts legacy order flow; UDP matches the authenticated TCP peer's source IP.
+# Each connector must have a distinct source IP.
+connector_listen_addr = "0.0.0.0:12000"
+
+# Paces each round's compute budget over the leader slot: the first round gets
+# this share of max_block_cost on top of an even split. 1.0 lets every round
+# use the whole max_block_cost.
+cost_pacer_intercept = 0.3
+
+# Shred receiver addresses configured on validators while connected to this relay.
+shred_receiver_addresses = ["127.0.0.1:1002"]
+shred_retransmit_receiver_addresses = ["127.0.0.1:1002"]
+
+shredstream_addr = "127.0.0.1:9001"
+
+# Optional UDP addresses that the transactions of simulated mini-blocks are
+# preconfirmed to (TXN\0 v4 datagrams), once sent to the connector, between
+# SLOT v1 datagrams that start and end each leader slot's TXN datagrams.
+# preconf_addrs = ["127.0.0.1:13000"]
+
+# Optional Discord or Slack webhook for panic alerts.
+# webhook_url = "https://discord.com/api/webhooks/<id>/<token>"
+
+validators_path = "validators.example.toml"
+
+[block_engine]
+core = 3
+listen_addr = "0.0.0.0:10000"
+# Signs searchers' challenges and tokens; created on first start, and refused
+# if it has any group or other permission. Keep it on persistent storage:
+# replacing it logs every searcher out.
+auth_key_path = "/var/relay/block-engine-auth.key"
+
+# Optional TLS listener serving the same BlockEngine gRPC service.
+# [block_engine.grpc_tls]
+# addr = "0.0.0.0:443"
+# cert_path = "/var/relay/tls/cert.pem"
+# key_path = "/var/relay/tls/key.pem"
+
+# Optional: Jito block engines this relay subscribes to as the validators of
+# connectors with use_jito_receiver.
+# jito_block_engines = [
+#     "<region>.mainnet.block-engine.jito.wtf",
+# ]
+
+# Market ticks: with this section, each round starts with a signed tick, paid
+# by this key (5000 lamports a tick). The relay sends it to the leader as its
+# own graph ahead of the round's mini block, and in round control.
+# [market_tick]
+# keypair_path = "/var/relay/market-tick-keypair.json"
+
+[[builders]]
+addr = "192.0.2.1:13000"
+builder_id = "BUILDER_1"
+
+[[builders]]
+addr = "192.0.2.2:13001"
+builder_id = "BUILDER_2"
+auction = { validators = ["11111111111111111111111111111111"] }
+
+[logging.stdout]
+enable_ansi = true
+enabled = true
+level = "info"
+
+[logging.file]
+enabled = false
+level = "info"
+max_days = 30
+
+[clickhouse]
+# The migrations create their tables in this database; create it before the first start.
+database = "relay"
+url = "http://127.0.0.1:8123"
+user = "default"

@@ -1,0 +1,11 @@
+// Modified for GBX from shared.proto in https://github.com/jito-labs/mev-protos.
+
+syntax = "proto3";
+
+package shared;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+  google.protobuf.Timestamp ts = 1;
+}

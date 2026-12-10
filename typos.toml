@@ -1,0 +1,9 @@
+[files]
+extend-exclude = ["crates/connector/mev-protos", "crates/connector/src/jito_protos/generated", "crates/protos/src/generated"]
+
+[default]
+extend-ignore-re = [
+    "(#|//)\\s*spellchecker:ignore-next-line\\n.*",
+    "solana_address::address!\\(\"[A-Za-z0-9]+\"\\)",
+    "Address::from_str_const\\(\"[A-Za-z0-9]+\"\\)",
+]

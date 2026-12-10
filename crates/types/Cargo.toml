@@ -1,0 +1,38 @@
+[package]
+edition.workspace = true
+name = "gbx-types"
+version = "0.1.0"
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+agave-scheduler-bindings.workspace = true
+bs58.workspace = true
+clickhouse.workspace = true
+const-hex.workspace = true
+flux.workspace = true
+rand.workspace = true
+rts-alloc.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_repr.workspace = true
+solana-address = { workspace = true, features = ["wincode"] }
+solana-keypair.workspace = true
+solana-message.workspace = true
+solana-signature.workspace = true
+solana-signer.workspace = true
+solana-svm-transaction.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+wincode-derive.workspace = true
+wincode.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+solana-transaction = { workspace = true, features = ["wincode"] }
+tempfile.workspace = true

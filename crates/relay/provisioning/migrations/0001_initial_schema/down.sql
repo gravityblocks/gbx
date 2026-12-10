@@ -1,0 +1,1 @@
+-- The initial rollback is intentionally non-destructive.

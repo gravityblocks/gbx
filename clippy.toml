@@ -1,0 +1,6 @@
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "std HashMap is slower in order to be DoS-resistant", replacement = "rustc_hash::FxHashMap" },
+  { path = "std::collections::HashSet", reason = "std HashSet is slower in order to be DoS-resistant", replacement = "rustc_hash::FxHashSet" },
+  { path = "std::time::Instant", reason="Use Flux instead, it's quicker.", replacement="flux::timing::Instant"}
+]
+too-many-lines-threshold = 200

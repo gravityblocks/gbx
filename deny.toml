@@ -1,0 +1,8 @@
+# Read by `just advisories` (cargo deny check advisories).
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: fixed in 5.1, which the Solana crates (^4) cannot take; 4.2 uses AVX-512 only when configured to" },
+  { id = "RUSTSEC-2026-0592", reason = "url 1.7.2: only via jsonrpc-core-client v18, the connector's admin IPC client, which has no release without it" },
+  { id = "RUSTSEC-2024-0421", reason = "idna 0.1.5: only via url 1.7.2, as above" },
+  { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained; the connector and the Solana crates use it" },
+]
