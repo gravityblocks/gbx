@@ -29,3 +29,6 @@ jito_tip_weight_bps = 10000
 # port_index = 0
 # The others follow in their order while it is down.
 # home = "tpu-1"
+# False: the relay never sends the connector the receiver's address, so the
+# connector always uses the address set in its config.
+# advertise = false
