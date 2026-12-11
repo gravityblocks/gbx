@@ -6,6 +6,7 @@ use flux::{
     timing::{Duration, Instant, Repeater},
 };
 use flux_network::Network;
+use solana_address::Address;
 use tracing::info;
 
 use super::{AuctionEvent, BlockEngine, MempoolOrder};
@@ -37,12 +38,21 @@ impl GrpcTile {
     /// # Panics
     /// If `config` has no `[block_engine]`.
     #[must_use]
-    pub fn new(config: &Config, orders: OrderReader) -> Self {
+    pub fn new(
+        config: &Config,
+        orders: OrderReader,
+        added: rtrb::Consumer<Box<[Address]>>,
+    ) -> Self {
         let engine_config = config.block_engine.as_ref().expect("BlockEngine config");
         let clickhouse = config.clickhouse.as_ref().expect("validated ClickHouse config");
         let mut net = Network::default();
-        let engine =
-            BlockEngine::new(&mut net, engine_config, clickhouse.client(), &config.connectors);
+        let engine = BlockEngine::new(
+            &mut net,
+            engine_config,
+            clickhouse.client(),
+            &config.connectors,
+            added,
+        );
         let addrs = &config.preconf_addrs;
         let preconf = (!addrs.is_empty()).then(|| {
             info!(?addrs, "sending preconfirmations");

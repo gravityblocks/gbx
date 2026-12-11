@@ -13,7 +13,8 @@ use flux_network::tls::{
     rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use gbx_common::{
-    AlertWebhook, LoggingConfig, SecretString, env_string, load_config, rpc::RpcEndpoint,
+    AlertWebhook, LoggingConfig, SecretString, env_string, load_config, parse_strict,
+    rpc::RpcEndpoint,
 };
 use gbx_types::{builder::messages::BuilderId, tpu_receiver::MAX_TPU_RECEIVER_PORTS};
 use rand::RngExt as _;
@@ -47,7 +48,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub clickhouse: Option<ClickhouseConfig>,
-    validators_path: PathBuf,
+    /// Resolved against the config file's directory on load.
+    pub(crate) validators_path: PathBuf,
     #[serde(skip_deserializing)]
     pub connectors: Vec<ConnectorConfig>,
     #[serde(skip_deserializing)]
@@ -111,12 +113,18 @@ impl ClickhouseConfig {
 impl Config {
     pub fn load(path: &str) -> Self {
         let mut config: Self = load_config(path);
-        // TODO: reload the registry when it changes, so adding a validator
-        // needs no restart.
-        let registry = Registry::load(&Path::new(path).with_file_name(&config.validators_path));
-        config.connectors = registry.validators;
-        config.tpu_receivers = registry.tpu_receivers;
+        config.validators_path = Path::new(path).with_file_name(&config.validators_path);
+        config.set_registry(Registry::load(&config.validators_path));
         config
+    }
+
+    pub(crate) fn registry(&self) -> Registry {
+        Registry { tpu_receivers: self.tpu_receivers.clone(), validators: self.connectors.clone() }
+    }
+
+    pub(crate) fn set_registry(&mut self, registry: Registry) {
+        self.connectors = registry.validators;
+        self.tpu_receivers = registry.tpu_receivers;
     }
 
     pub fn take_rpc_endpoint(&mut self) -> eyre::Result<RpcEndpoint> {
@@ -254,7 +262,7 @@ impl AuctionPolicy {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ConnectorConfig {
     #[serde_as(as = "DisplayFromStr")]
     pub identity: Address,
@@ -284,7 +292,13 @@ pub struct ConnectorConfig {
     pub(crate) use_jito_receiver: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl ConnectorConfig {
+    pub fn tpu_port_index(&self) -> Option<u16> {
+        self.tpu_receiver.as_ref().map(|tpu| tpu.port_index)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct ValidatorTpuReceiver {
     /// Never reuse one: senders cache the address, so another validator on
     /// it would be attributed their transactions. A freed index is safe only
@@ -294,7 +308,7 @@ pub(crate) struct ValidatorTpuReceiver {
     pub(crate) home: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct TpuReceiverConfig {
     pub(crate) id: String,
     /// where relays connect over TCP and UDP.
@@ -302,7 +316,7 @@ pub(crate) struct TpuReceiverConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct Registry {
+pub struct Registry {
     #[serde(default)]
     pub(crate) tpu_receivers: Vec<TpuReceiverConfig>,
     #[serde(default)]
@@ -310,11 +324,22 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(crate) fn load(path: &Path) -> Self {
-        let path = path.to_str().expect("registry path is UTF-8");
-        let registry: Self = load_config(path);
-        registry.validate().unwrap_or_else(|error| panic!("invalid registry at {path}: {error}"));
-        registry
+    pub fn load(path: &Path) -> Self {
+        let raw = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("reading registry at {}: {err}", path.display()));
+        Self::parse(&raw)
+            .unwrap_or_else(|err| panic!("invalid registry at {}: {err:#}", path.display()))
+    }
+
+    /// Rejects unknown fields and invalid registries.
+    pub fn parse(raw: &str) -> eyre::Result<Self> {
+        let registry: Self = parse_strict(raw).map_err(|err| eyre::eyre!("{err:#}"))?;
+        registry.validate()?;
+        Ok(registry)
+    }
+
+    pub fn validators(&self) -> &[ConnectorConfig] {
+        &self.validators
     }
 
     fn validate(&self) -> eyre::Result<()> {

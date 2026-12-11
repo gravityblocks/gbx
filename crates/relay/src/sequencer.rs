@@ -204,31 +204,31 @@ impl Sequencer {
         pacing: Pacing,
         rpc_updates: rtrb::Consumer<RpcUpdate>,
     ) -> Self {
-        let leaders = connectors
-            .iter()
-            .map(|c| {
-                (c.identity, Leader {
-                    round_duration: c.round_duration,
-                    first_slot_round_duration: c
-                        .first_slot_round_duration
-                        .unwrap_or(c.round_duration),
-                    jito_tip_weight_bps_override: c.jito_tip_weight_bps,
-                    jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
-                    connected: false,
-                    slot_end: None,
-                    srtt: None,
-                })
-            })
-            .collect();
-        Self {
+        let mut sequencer = Self {
             slot_tracker: SlotTracker::new(),
-            leaders,
+            leaders: FxHashMap::default(),
             pacing,
             state: State::default(),
             rpc_updates,
             latest_blockhash: None,
             buf_pool: (0..BUF_POOL_SIZE).map(|_| Vec::with_capacity(BUF_BYTES)).collect(),
+        };
+        for c in connectors {
+            sequencer.add(c);
         }
+        sequencer
+    }
+
+    pub(crate) fn add(&mut self, c: &ConnectorConfig) {
+        self.leaders.insert(c.identity, Leader {
+            round_duration: c.round_duration,
+            first_slot_round_duration: c.first_slot_round_duration.unwrap_or(c.round_duration),
+            jito_tip_weight_bps_override: c.jito_tip_weight_bps,
+            jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
+            connected: false,
+            slot_end: None,
+            srtt: None,
+        });
     }
 
     pub(crate) fn round_duration(&self, identity: &Address, slot: u64) -> Duration {

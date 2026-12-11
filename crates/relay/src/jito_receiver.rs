@@ -124,7 +124,7 @@ pub(crate) struct StreamMessage<'a> {
 pub(crate) struct JitoReceiver {
     tls: Arc<ClientConfig>,
     engines: Box<[BlockEngine]>,
-    validators: Box<[Validator]>,
+    validators: Vec<Validator>,
     calls: FxHashMap<Call, CallOwner>,
     /// Calls to cancel: the other stream of a subscription that ended.
     to_cancel: Vec<Call>,
@@ -136,8 +136,13 @@ pub(crate) struct JitoReceiver {
 }
 
 impl JitoReceiver {
+    /// None without block engines. With no opted-in validator it stays idle
+    /// until one is added.
     pub(crate) fn new(hosts: &[String], connectors: &[ConnectorConfig]) -> Option<Self> {
-        let validators: Box<[Validator]> = connectors
+        if hosts.is_empty() {
+            return None;
+        }
+        let validators: Vec<Validator> = connectors
             .iter()
             .enumerate()
             .filter(|(_, c)| c.use_jito_receiver)
@@ -148,9 +153,6 @@ impl JitoReceiver {
                 logins: hosts.iter().map(|_| Login::new()).collect(),
             })
             .collect();
-        if validators.is_empty() {
-            return None;
-        }
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         let mut tls = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -191,6 +193,11 @@ impl JitoReceiver {
         })
     }
 
+    pub(crate) fn add(&mut self, connector: usize, identity: Address) {
+        let logins = self.engines.iter().map(|_| Login::new()).collect();
+        self.validators.push(Validator { connector, identity, session: None, logins });
+    }
+
     pub(crate) fn tick(
         &mut self,
         client: &mut GrpcClient,
@@ -198,7 +205,8 @@ impl JitoReceiver {
         connectors: &mut Connectors,
         sequencer: &Sequencer,
     ) {
-        if !self.scan.fired_at(now) {
+        // Unresolved, the block engines are never dialed.
+        if !self.scan.fired_at(now) || self.validators.is_empty() {
             return;
         }
         self.resolve(now);

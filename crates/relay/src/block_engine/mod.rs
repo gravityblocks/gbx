@@ -109,7 +109,10 @@ pub(crate) struct BlockEngine {
     buf: Vec<u8>,
     /// Each connector's identity and its transactions since the last flush, by
     /// connector index.
-    tx_batches: Box<[(Address, Vec<u8>)]>,
+    tx_batches: Vec<(Address, Vec<u8>)>,
+    /// The identities of connectors the registry added, in connector index
+    /// order.
+    added: rtrb::Consumer<Box<[Address]>>,
 }
 
 struct Service {
@@ -141,6 +144,7 @@ impl BlockEngine {
         config: &BlockEngineConfig,
         clickhouse: clickhouse::Client,
         connectors: &[ConnectorConfig],
+        added: rtrb::Consumer<Box<[Address]>>,
     ) -> Self {
         let (searchers, searcher_updates) = spawn_searcher_updates(clickhouse)
             .expect("failed to load BlockEngine registered searchers from ClickHouse");
@@ -173,6 +177,15 @@ impl BlockEngine {
                 .iter()
                 .map(|c| (c.identity, Vec::with_capacity(MAX_BATCH_BYTES)))
                 .collect(),
+            added,
+        }
+    }
+
+    fn take_added(&mut self) {
+        while let Ok(added) = self.added.pop() {
+            let batches =
+                added.iter().map(|&identity| (identity, Vec::with_capacity(MAX_BATCH_BYTES)));
+            self.tx_batches.extend(batches);
         }
     }
 
@@ -233,6 +246,7 @@ impl BlockEngine {
         while let Ok(searchers) = self.searcher_updates.pop() {
             self.refresh(searchers);
         }
+        self.take_added();
         let Service { mempool, bundles, .. } = &mut self.service;
         if mempool.heartbeat.fired_at(now) {
             mempool.send_public(&mut self.grpc, &[]);
@@ -272,6 +286,11 @@ impl BlockEngine {
 
     /// Streams `order`, whose transactions are `bytes`.
     pub(crate) fn on_order(&mut self, order: &MempoolOrder, bytes: &[u8], p: &RelaySpineProducers) {
+        if order.connector >= self.tx_batches.len() {
+            // Its connector was added since the last `tick`: the watcher
+            // queues an addition here before the network tile can see it.
+            self.take_added();
+        }
         let identity = self.tx_batches[order.connector].0;
         match Option::from(order.bundle_id) {
             None => {

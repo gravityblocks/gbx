@@ -28,7 +28,7 @@ use crate::{
     admin::ControlMessage,
     block_engine::{AuctionEvent, AuctionEventKind},
     builders::Builders,
-    config::Config,
+    config::{Config, ConnectorConfig},
     connectors::{Chain, Connectors},
     jito_receiver::JitoReceiver,
     market_tick::{MarketTick, MarketTicker, TickStamp},
@@ -64,6 +64,7 @@ impl NetworkTile {
         config: &Config,
         rpc_endpoint: RpcEndpoint,
         control_rx: rtrb::Consumer<ControlMessage>,
+        added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
         order_store: OrderStore,
     ) -> Self {
         let mut net = Network::default();
@@ -124,6 +125,7 @@ impl NetworkTile {
             builders: Builders::new(&mut net, builder_group, &config.builders),
             tpu_receiver,
             jito_receiver,
+            added_rx,
             sequencer: Sequencer::new(
                 &config.connectors,
                 Pacing {
@@ -154,6 +156,8 @@ pub(crate) struct State {
     pub(crate) builders: Builders,
     pub(crate) tpu_receiver: Option<TpuReceivers>,
     pub(crate) jito_receiver: Option<JitoReceiver>,
+    /// Validators the registry watcher added.
+    added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
     pub(crate) sequencer: Sequencer,
     pub(crate) order_store: OrderStore,
     preconf: Option<PreconfIndexer>,
@@ -179,6 +183,11 @@ impl State {
         self.last_loop = now;
         self.stats.loop_gap = self.stats.loop_gap.max(gap);
 
+        while let Ok(added) = self.added_rx.pop() {
+            for config in &added {
+                self.add_validator(config);
+            }
+        }
         self.connectors.tick(now, &mut self.sequencer, self.tpu_receiver.as_mut());
         lap.record(&mut self.stats.connectors_tick);
 
