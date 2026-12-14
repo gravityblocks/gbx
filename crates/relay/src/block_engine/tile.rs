@@ -12,6 +12,7 @@ use super::{AuctionEvent, BlockEngine, MempoolOrder};
 use crate::{
     config::Config,
     order_store::OrderReader,
+    permissions::PermissionSnapshot,
     preconf::{Preconf, PreconfEvent},
     spine::RelaySpine,
     stats::{BlockEngineStats, Lap},
@@ -23,6 +24,7 @@ use crate::{
 pub struct GrpcTile {
     net: Network,
     engine: BlockEngine,
+    permissions_rx: rtrb::Consumer<PermissionSnapshot>,
     orders: OrderReader,
     /// The order being read out of the order store; used once the read
     /// validates.
@@ -37,12 +39,14 @@ impl GrpcTile {
     /// # Panics
     /// If `config` has no `[block_engine]`.
     #[must_use]
-    pub fn new(config: &Config, orders: OrderReader) -> Self {
+    pub fn new(
+        config: &Config,
+        orders: OrderReader,
+        permissions_rx: rtrb::Consumer<PermissionSnapshot>,
+    ) -> Self {
         let engine_config = config.block_engine.as_ref().expect("BlockEngine config");
-        let clickhouse = config.clickhouse.as_ref().expect("validated ClickHouse config");
         let mut net = Network::default();
-        let engine =
-            BlockEngine::new(&mut net, engine_config, clickhouse.client(), &config.connectors);
+        let engine = BlockEngine::new(&mut net, engine_config, &config.connectors);
         let addrs = &config.preconf_addrs;
         let preconf = (!addrs.is_empty()).then(|| {
             info!(?addrs, "sending preconfirmations");
@@ -51,6 +55,7 @@ impl GrpcTile {
         Self {
             net,
             engine,
+            permissions_rx,
             orders,
             bytes: Vec::new(),
             preconf,
@@ -75,6 +80,14 @@ impl Tile<RelaySpine> for GrpcTile {
         self.last_loop = now;
 
         let engine = &mut self.engine;
+        while let Ok(permissions) = self.permissions_rx.pop() {
+            engine.refresh(permissions.searchers);
+            if let Some(preconf) = &mut self.preconf {
+                preconf.refresh(permissions.preconfs);
+            }
+        }
+        lap.record(&mut self.stats.tick);
+
         if self.net.poll_with(|event| {
             if !engine.on_event(&event, ingestion_t.real(), &adapter.producers) {
                 unreachable!("event from unknown network group");
@@ -101,20 +114,18 @@ impl Tile<RelaySpine> for GrpcTile {
         if let Some(preconf) = preconf.as_mut() {
             adapter.consume(|event: PreconfEvent, _| match event {
                 PreconfEvent::Node(node) => {
-                    let read = orders.read(&node.handle, bytes);
-                    stats.orders_lost += u64::from(!read);
-                    stats.preconfs_dropped +=
-                        preconf.on_node(&node, read.then_some(bytes.as_slice()));
+                    stats.preconfs_dropped += preconf.on_node(&node, || {
+                        let read = orders.read(&node.handle, bytes);
+                        stats.orders_lost += u64::from(!read);
+                        read.then_some(bytes.as_slice())
+                    });
                 }
-                PreconfEvent::LeaderSlotStatus { slot, status } => {
-                    stats.preconfs_dropped += preconf.on_slot_status(slot, status);
+                PreconfEvent::LeaderSlotStatus { slot, leader, status } => {
+                    stats.preconfs_dropped += preconf.on_slot_status(slot, leader, status);
                 }
             });
         }
         lap.record(&mut self.stats.preconf);
-
-        self.engine.tick(now);
-        lap.record(&mut self.stats.tick);
 
         self.engine.flush(&mut self.net);
         lap.record(&mut self.stats.flush);

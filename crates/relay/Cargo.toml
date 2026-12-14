@@ -16,6 +16,7 @@ flux.workspace = true
 flux-clickhouse.workspace = true
 flux-dns.workspace = true
 flux-network = { workspace = true, features = ["tls"] }
+flux-postgres.workspace = true
 gbx-common.workspace = true
 gbx-types.workspace = true
 http.workspace = true

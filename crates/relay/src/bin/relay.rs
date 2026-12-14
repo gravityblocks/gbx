@@ -8,7 +8,7 @@ use gbx_common::{init_tracing_log, panic_hook};
 use gbx_relay::{
     admin::{self, ControlMessage},
     block_engine::GrpcTile,
-    config::Config,
+    config::{ClickhouseConfig, Config},
     gatherer::GathererTile,
     metrics,
     network::NetworkTile,
@@ -49,35 +49,35 @@ fn main() {
         info!(builder_id = %b.builder_id, address = %b.addr, auction = ?b.auction, "builder");
     }
 
-    let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
-    if config.block_engine.is_some() {
-        sync_migrations(&config);
+    if let Some(ch) = &config.clickhouse {
+        sync_migrations(ch);
+        info!(db = ch.database, "writing telemetry to clickhouse");
     } else {
-        info!("BlockEngine disabled");
+        warn!("clickhouse write disabled; telemetry will be lost");
     }
+
+    let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
     spawn_http_servers(config.metrics_listen_addr(), config.admin_listen_addr(), control_tx);
 
     let spine = RelaySpine::new(None);
     let panic_hook = panic_hook(&instance_id, webhook_url);
     spine.start(Some(panic_hook), Some(std::time::Duration::from_secs(1)), |spine| {
-        if let Some(ch) = config.clickhouse.as_ref() {
-            info!(db = ch.database, "writing telemetry to clickhouse");
-        } else {
-            warn!("clickhouse write disabled; telemetry will be lost");
-        }
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
+        let (permissions_tx, permissions_rx) = rtrb::RingBuffer::new(4);
         attach_tile(
-            GathererTile::new(instance_id.clone(), &config, order_store.reader()),
+            GathererTile::new(&config, order_store.reader(), permissions_tx),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
 
-        if let Some(engine) = config.block_engine.as_ref() {
+        if let Some(engine) = &config.block_engine {
             attach_tile(
-                GrpcTile::new(&config, order_store.reader()),
+                GrpcTile::new(&config, order_store.reader(), permissions_rx),
                 spine,
                 TileConfig::new(engine.core, Some(ThreadNiceness::High)),
             );
+        } else {
+            info!("BlockEngine disabled");
         }
 
         attach_tile(
@@ -88,9 +88,7 @@ fn main() {
     });
 }
 
-/// Brings `ClickHouse` up to date before the `BlockEngine` reads its searchers.
-fn sync_migrations(config: &Config) {
-    let ch = config.clickhouse.as_ref().expect("validated ClickHouse config");
+fn sync_migrations(ch: &ClickhouseConfig) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     if let Err(err) = runtime.block_on(gbx_relay::RELAY_MIGRATIONS.sync(&ch.client())) {
         warn!(%err, "migration sync failed");

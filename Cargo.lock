@@ -1235,6 +1235,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-postgres"
+version = "0.14.0"
+source = "git+https://github.com/gattaca-com/flux.git#f3e7460632c4a57dee2a92571f3f7ffdf78231b9"
+dependencies = [
+ "base64 0.22.1",
+ "flux-network",
+ "hmac",
+ "rand 0.9.4",
+ "serde",
+ "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
 name = "flux-timing"
 version = "0.14.0"
 source = "git+https://github.com/gattaca-com/flux.git#f3e7460632c4a57dee2a92571f3f7ffdf78231b9"
@@ -1515,6 +1529,7 @@ dependencies = [
  "flux-clickhouse",
  "flux-dns",
  "flux-network",
+ "flux-postgres",
  "gbx-common",
  "gbx-types",
  "http",

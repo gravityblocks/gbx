@@ -3,7 +3,7 @@ use std::net::Ipv6Addr;
 use clickhouse::Row;
 use flux::timing::Nanos;
 use flux_clickhouse::{BufferedTable, ClickHouse};
-use flux_network::Network;
+use flux_network::{NetworkCore, NetworkEvent};
 use gbx_types::{
     BundleId, ExecutionResult, MiniBlockUuid,
     ffi_safety::FfiOption,
@@ -73,11 +73,11 @@ pub(super) struct ClickhouseData {
     order_bytes: Vec<u8>,
     pending: ClickhouseBatch,
     ch_client: ClickHouse,
-    ch_network: Network,
 }
 
 impl ClickhouseData {
     pub(super) fn new(
+        net: &mut NetworkCore,
         instance_id: String,
         ch_config: &ClickhouseConfig,
         orders: OrderReader,
@@ -102,15 +102,13 @@ impl ClickhouseData {
         for (name, value) in ch_url.query_pairs() {
             ch_client = ch_client.with_setting(&name, &value);
         }
-        let mut ch_network = Network::default();
-        ch_client.connect(&mut ch_network);
+        ch_client.connect(net);
         Self {
             instance_id,
             orders,
             order_bytes: Vec::new(),
             pending: ClickhouseBatch::new(),
             ch_client,
-            ch_network,
         }
     }
 
@@ -118,14 +116,15 @@ impl ClickhouseData {
         self.pending.is_empty()
     }
 
-    pub(super) fn tick(&mut self) {
+    pub(super) fn on_event(&mut self, event: &NetworkEvent<'_>) {
+        self.ch_client.on_event(event);
+    }
+
+    pub(super) fn tick(&mut self, net: &mut NetworkCore) {
         self.pending.flush(&mut self.ch_client, |table, err| {
             error!(?err, table, "failed to encode clickhouse row; dropping row");
         });
-        self.ch_network.poll_with(|event| {
-            self.ch_client.on_event(&event);
-        });
-        self.ch_client.drive(&mut self.ch_network, |id, result| {
+        self.ch_client.drive(net, |id, result| {
             if let Some(table) = self.pending.on_result(id, &result) &&
                 let Err(err) = result
             {

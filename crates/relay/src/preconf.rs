@@ -14,9 +14,14 @@ use std::{
 
 use flux::type_hash_derive::TypeHash;
 use gbx_types::{MiniBlockUuid, builder::wire_view::GraphView};
+use solana_address::Address;
 use tracing::{info, warn};
 
-use crate::order_store::{OrderHandle, OrderStore};
+use crate::{
+    config::PreconfDestination,
+    order_store::{OrderHandle, OrderStore},
+    permissions::PreconfDestinations,
+};
 
 const MAGIC: [u8; 4] = *b"TXN\0";
 const VERSION: u8 = 4;
@@ -56,7 +61,12 @@ pub(crate) enum LeaderSlotStatus {
 #[repr(C)]
 pub(crate) enum PreconfEvent {
     Node(PreconfNode),
-    LeaderSlotStatus { slot: u64, status: LeaderSlotStatus },
+    LeaderSlotStatus {
+        slot: u64,
+        #[type_hash(literal = "Address")]
+        leader: Address,
+        status: LeaderSlotStatus,
+    },
 }
 
 /// A simulated mini-block's stored node, in dispatch order.
@@ -81,7 +91,7 @@ pub(crate) struct PreconfIndexer {
     /// The next transaction's index in `slot`.
     next_index: u64,
     /// The slot whose `BankCreated` was emitted last, until its `BankFrozen`.
-    open_slot: Option<u64>,
+    open_slot: Option<(u64, Address)>,
 }
 
 impl PreconfIndexer {
@@ -91,6 +101,7 @@ impl PreconfIndexer {
     /// slot's `BankFrozen` if it is another.
     pub(crate) fn on_dispatch(
         &mut self,
+        leader: Address,
         graph: &GraphView<'_>,
         is_success: Option<&[u8]>,
         store: &OrderStore,
@@ -120,7 +131,7 @@ impl PreconfIndexer {
             };
             match pending.replace(node) {
                 Some(previous) => emit(PreconfEvent::Node(previous)),
-                None => self.open_slot(graph.slot, &mut emit),
+                None => self.open_slot(graph.slot, leader, &mut emit),
             }
         }
         if let Some(last) = pending {
@@ -131,35 +142,48 @@ impl PreconfIndexer {
     /// Emits the open slot's `BankFrozen` if it is before `slot`: none of
     /// its mini-blocks are dispatched after this.
     pub(crate) fn end_slot_before(&mut self, slot: u64, mut emit: impl FnMut(PreconfEvent)) {
-        if let Some(open) = self.open_slot &&
+        if let Some((open, leader)) = self.open_slot &&
             open < slot
         {
             self.open_slot = None;
             emit(PreconfEvent::LeaderSlotStatus {
                 slot: open,
+                leader,
                 status: LeaderSlotStatus::BankFrozen,
             });
         }
     }
 
-    fn open_slot(&mut self, slot: u64, emit: &mut impl FnMut(PreconfEvent)) {
-        if self.open_slot == Some(slot) {
+    fn open_slot(&mut self, slot: u64, leader: Address, emit: &mut impl FnMut(PreconfEvent)) {
+        if self.open_slot == Some((slot, leader)) {
             return;
         }
-        if let Some(open) = self.open_slot {
+        if let Some((open, previous)) = self.open_slot {
             emit(PreconfEvent::LeaderSlotStatus {
                 slot: open,
+                leader: previous,
                 status: LeaderSlotStatus::BankFrozen,
             });
         }
-        self.open_slot = Some(slot);
-        emit(PreconfEvent::LeaderSlotStatus { slot, status: LeaderSlotStatus::BankCreated });
+        self.open_slot = Some((slot, leader));
+        emit(PreconfEvent::LeaderSlotStatus {
+            slot,
+            leader,
+            status: LeaderSlotStatus::BankCreated,
+        });
     }
 }
 
 pub(crate) struct Preconf {
-    /// One connected to each preconfirmation address.
     sockets: Vec<UdpSocket>,
+    destinations: PreconfDestinations,
+    /// Remember the slot and leader from `BankCreated` so we can look up
+    /// destinations without repeating the leader in every `PreconfNode`.
+    open_slot: Option<(u64, Address)>,
+    batch: DatagramBatch,
+}
+
+struct DatagramBatch {
     /// The current mini-block's datagrams, `DATAGRAM_CAP` bytes apart.
     datagrams: Vec<u8>,
     /// Each datagram's length.
@@ -173,69 +197,114 @@ pub(crate) struct Preconf {
 }
 
 // SAFETY: the raw pointers in `iovecs` and `msgs` are written right before
-// each `sendmmsg` and only read by it, on the thread that owns `Preconf`.
+// each `sendmmsg` and only read by it, on the thread that owns the batch.
 #[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for Preconf {}
+unsafe impl Send for DatagramBatch {}
 
 impl Preconf {
-    pub(crate) fn new(addrs: &[SocketAddr]) -> io::Result<Self> {
-        let sockets = addrs.iter().map(|&addr| connect(addr)).collect::<io::Result<_>>()?;
-        // SAFETY: all-zero iovecs and message headers are valid and empty.
-        let mut msgs: Box<[libc::mmsghdr; BATCH]> = Box::new(unsafe { mem::zeroed() });
-        for msg in &mut *msgs {
-            msg.msg_hdr.msg_iovlen = 1;
-        }
+    pub(crate) fn new(addrs: &[PreconfDestination]) -> io::Result<Self> {
+        let sockets = addrs.iter().map(|d| connect(d.addr)).collect::<io::Result<_>>()?;
         Ok(Self {
             sockets,
-            datagrams: vec![0; BATCH * DATAGRAM_CAP],
-            lens: Vec::with_capacity(BATCH),
-            txs: 0,
-            iovecs: Box::new(unsafe { mem::zeroed() }),
-            msgs,
+            destinations: PreconfDestinations::default(),
+            open_slot: None,
+            batch: DatagramBatch::new(),
         })
     }
 
+    pub(crate) fn refresh(&mut self, destinations: PreconfDestinations) {
+        self.destinations = destinations;
+        if self.open_slot.is_some_and(|(_, leader)| !self.destinations.contains_key(&leader)) {
+            self.batch.clear();
+        }
+    }
+
     /// Encodes `node`'s transactions, a bundle's in turn; with the
-    /// mini-block's last node, sends them all. `order` is the node's bytes,
+    /// mini-block's last node, sends them all. `read` returns the node's bytes,
     /// `None` if the store overwrote them. How many datagrams were dropped.
-    pub(crate) fn on_node(&mut self, node: &PreconfNode, order: Option<&[u8]>) -> u64 {
-        if let Some(order) = order {
+    pub(crate) fn on_node<'a>(
+        &mut self,
+        node: &PreconfNode,
+        read: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> u64 {
+        let Some((slot, leader)) = self.open_slot else { return 0 };
+        if slot != node.slot {
+            return 0;
+        }
+        let Some(indices) = self.destinations.get_mut(&leader) else { return 0 };
+        if let Some(order) = read() {
             let status = if node.is_success { SUCCESS } else { REVERT };
             let mut start = 0;
             for (index, &end) in (node.first_index..).zip(&node.handle.transaction_ends) {
-                self.encode(node.slot, index, status, &order[start..end]);
+                self.batch.encode(node.slot, index, status, &order[start..end]);
                 start = end;
             }
         }
         if !node.is_last {
             return 0;
         }
-        let dropped = self.flush();
+        let dropped = self.batch.flush(&self.sockets, indices);
         info!(
             slot = node.slot,
             uuid = ?node.uuid,
-            txs = self.txs,
-            datagrams = self.lens.len(),
+            txs = self.batch.txs,
+            datagrams = self.batch.lens.len(),
             dropped,
             "preconfirmed mini-block"
         );
-        self.lens.clear();
-        self.txs = 0;
+        self.batch.clear();
         dropped
     }
 
-    /// Sends `slot`'s status to every address. How many sends failed.
-    pub(crate) fn on_slot_status(&self, slot: u64, status: LeaderSlotStatus) -> u64 {
+    /// Sends `slot`'s status to its authorized destinations. How many sends
+    /// failed.
+    pub(crate) fn on_slot_status(
+        &mut self,
+        slot: u64,
+        leader: Address,
+        status: LeaderSlotStatus,
+    ) -> u64 {
+        if status == LeaderSlotStatus::BankCreated {
+            self.open_slot = Some((slot, leader));
+            self.batch.clear();
+        } else if self.open_slot == Some((slot, leader)) {
+            self.open_slot = None;
+        } else {
+            return 0;
+        }
+        let Some(indices) = self.destinations.get(&leader) else { return 0 };
         let datagram = encode_slot_status(slot, status);
         let mut dropped = 0;
-        for socket in &self.sockets {
-            if let Err(err) = socket.send(&datagram) {
+        for &i in indices {
+            if let Err(err) = self.sockets[i].send(&datagram) {
                 warn!(slot, ?status, %err, "failed to send leader slot status");
                 dropped += 1;
             }
         }
         info!(slot, ?status, dropped, "sent leader slot status");
         dropped
+    }
+}
+
+impl DatagramBatch {
+    fn new() -> Self {
+        // SAFETY: all-zero iovecs and message headers are valid and empty.
+        let mut msgs: Box<[libc::mmsghdr; BATCH]> = Box::new(unsafe { mem::zeroed() });
+        for msg in &mut *msgs {
+            msg.msg_hdr.msg_iovlen = 1;
+        }
+        Self {
+            datagrams: vec![0; BATCH * DATAGRAM_CAP],
+            lens: Vec::with_capacity(BATCH),
+            txs: 0,
+            iovecs: Box::new(unsafe { mem::zeroed() }),
+            msgs,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lens.clear();
+        self.txs = 0;
     }
 
     /// Appends `tx`'s datagrams.
@@ -263,13 +332,12 @@ impl Preconf {
         self.txs += 1;
     }
 
-    /// Sends the encoded datagrams to each address, starting from the next
-    /// one each mini-block so none is always last. How many were dropped,
-    /// across them.
-    fn flush(&mut self) -> u64 {
-        let dropped =
-            (0..self.sockets.len()).map(|i| self.flush_to(self.sockets[i].as_raw_fd())).sum();
-        self.sockets.rotate_left(1);
+    /// Sends the encoded datagrams to each active address, starting from the
+    /// next one each mini-block so none is always last. How many were
+    /// dropped, across them.
+    fn flush(&mut self, sockets: &[UdpSocket], indices: &mut [usize]) -> u64 {
+        let dropped = indices.iter().map(|&i| self.flush_to(sockets[i].as_raw_fd())).sum();
+        indices.rotate_left(1);
         dropped
     }
 
@@ -422,6 +490,16 @@ mod tests {
 
     use super::*;
 
+    fn authorized(addrs: [SocketAddr; 2]) -> Preconf {
+        let destinations = [
+            PreconfDestination { addr: addrs[0], distributor_id: "north".parse().unwrap() },
+            PreconfDestination { addr: addrs[1], distributor_id: "south".parse().unwrap() },
+        ];
+        let mut preconf = Preconf::new(&destinations).unwrap();
+        preconf.refresh(std::iter::once((Address::default(), vec![0, 1])).collect());
+        preconf
+    }
+
     /// Transactions go out to every address in node order, a bundle's in
     /// turn, indexed on through the slot and from 0 in the next, with their
     /// node's status.
@@ -430,7 +508,7 @@ mod tests {
         let (socket, other) =
             (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
         let addrs = [socket.local_addr().unwrap(), other.local_addr().unwrap()];
-        let mut preconf = Preconf::new(&addrs).unwrap();
+        let mut preconf = authorized(addrs);
 
         // A signature count, then the first signature: the tx's prefix is `[1;
         // 16]`.
@@ -499,14 +577,16 @@ mod tests {
         let dispatch = |indexer: &mut PreconfIndexer, graph: &[u8], is_success: Option<&[u8]>| {
             let mut events = Vec::new();
             let view = GraphView::parse(graph).unwrap();
-            indexer.on_dispatch(&view, is_success, &store, |event| events.push(event));
+            indexer.on_dispatch(Address::default(), &view, is_success, &store, |event| {
+                events.push(event);
+            });
             // One per stored node of a simulated mini-block, only the last
             // flagged; none for a static one.
             let flags = events
                 .iter()
                 .filter_map(|event| match event {
                     PreconfEvent::Node(node) => Some(node.is_last),
-                    PreconfEvent::LeaderSlotStatus { slot: _, status: _ } => None,
+                    PreconfEvent::LeaderSlotStatus { .. } => None,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(flags, if is_success.is_some() { &[false, true][..] } else { &[] });
@@ -517,9 +597,9 @@ mod tests {
             events
                 .into_iter()
                 .map(|event| match event {
-                    PreconfEvent::Node(node) => preconf.on_node(&node, store.get(node.handle)),
-                    PreconfEvent::LeaderSlotStatus { slot, status } => {
-                        preconf.on_slot_status(slot, status)
+                    PreconfEvent::Node(node) => preconf.on_node(&node, || store.get(node.handle)),
+                    PreconfEvent::LeaderSlotStatus { slot, leader, status } => {
+                        preconf.on_slot_status(slot, leader, status)
                     }
                 })
                 .sum()
@@ -556,10 +636,12 @@ mod tests {
     #[test]
     fn rotates_first_address() {
         let addrs = ["127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap()];
-        let mut preconf = Preconf::new(&addrs).unwrap();
+        let mut preconf = authorized(addrs);
+        preconf.on_slot_status(1, Address::default(), LeaderSlotStatus::BankCreated);
         for expected in [addrs[0], addrs[1], addrs[0]] {
-            assert_eq!(preconf.sockets[0].peer_addr().unwrap(), expected);
-            preconf.flush();
+            let indices = preconf.destinations.get_mut(&Address::default()).unwrap();
+            assert_eq!(preconf.sockets[indices[0]].peer_addr().unwrap(), expected);
+            preconf.batch.flush(&preconf.sockets, indices);
         }
     }
 

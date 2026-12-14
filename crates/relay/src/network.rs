@@ -506,7 +506,7 @@ impl State {
         }
         let graph = &mb.graph.view();
         let is_success = (!mb.is_static()).then(|| mb.graph.is_success());
-        preconf.on_dispatch(graph, is_success, &self.order_store, |event| p.produce(event));
+        preconf.on_dispatch(leader, graph, is_success, &self.order_store, |event| p.produce(event));
     }
 
     /// Ends the preconfirmed slot if it is before `slot`.
