@@ -18,14 +18,22 @@ def release_tag(crate, target):
         raise ValueError(f"{crate} version must be MAJOR.MINOR.PATCH, optionally -alpha.N or -beta.N")
 
     tag = f"{crate}-v{version}"
-    for existing in {tag, f"{crate}-v{match[1]}"}:
+    commit = subprocess.check_output(["git", "rev-parse", "--verify", f"{target}^{{commit}}"], text=True).strip()
+    for existing in (tag, f"{crate}-v{match[1]}"):
         result = subprocess.run(
-            ["git", "rev-parse", "--quiet", "--verify", f"refs/tags/{existing}"],
-            stdout=subprocess.DEVNULL,
+            ["git", "rev-parse", "--quiet", "--verify", f"refs/tags/{existing}^{{commit}}"],
+            capture_output=True,
+            text=True,
             check=False,
         )
         if result.returncode == 0:
-            raise ValueError(f"{existing} already exists; bump the {crate} version before releasing")
+            bump = (
+                f"To release, raise version in crates/{crate}/Cargo.toml in a PR, merge it, "
+                "and start a new run of this workflow (not a re-run)."
+            )
+            if result.stdout.strip() == commit:
+                raise ValueError(f"{existing} already tags this commit, so it is released. {bump}")
+            raise ValueError(f"{existing} already exists, at {result.stdout.strip()[:12]}. {bump}")
         if result.returncode != 1:
             raise ValueError(f"could not check whether {existing} exists")
     return tag

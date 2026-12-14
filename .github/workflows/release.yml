@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       crate:
-        description: "Binary to release, at the version in its Cargo.toml"
+        description: "Binary to release, at the version in its Cargo.toml: bump crates/<crate>/Cargo.toml in a merged PR first"
         required: true
         type: choice
         options:
@@ -46,7 +46,10 @@ jobs:
           CRATE: ${{ inputs.crate }}
           TARGET: ${{ steps.resolve.outputs.target }}
         run: |
-          NEXT_TAG=$(python3 .github/scripts/release-tag.py "$CRATE" "$TARGET")
+          if ! NEXT_TAG=$(python3 .github/scripts/release-tag.py "$CRATE" "$TARGET" 2>"$RUNNER_TEMP/error"); then
+            echo "::error title=No tag cut::$(cat "$RUNNER_TEMP/error")"
+            exit 1
+          fi
           echo "next_tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
           echo "Release tag: $NEXT_TAG (at $TARGET)"
 
