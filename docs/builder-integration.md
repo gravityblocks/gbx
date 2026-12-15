@@ -1,8 +1,7 @@
 # Builder integration
 
-Block builder access to GBX relays is permissioned. Reach out via
-[Telegram](https://t.me/gravityblocks) to onboard before connecting to staging
-or mainnet relays.
+Block builder access to GBX relays is currently permissioned. Reach out via
+[Telegram](https://t.me/gravityblocks) before starting the integration.
 
 ## Starting points
 
@@ -26,19 +25,20 @@ or mainnet relays.
 - Apply every `ApplyMiniBlock` to your simulated state in order, including winning mini-blocks from other builders (`MiniBlockKind::Chosen`) and relay-generated market ticks.
 - Round 0 of a slot opens before the slot starts so its winner is ready when the slot begins.
 - On the last slot of a leadership, the final round's winner receives `OpenRound { tail_winner: Some(builder_id) }` and can stream tail increments (`BuilderToRelay::MiniBlockV3` with `GraphLink`) as they arrive while `cost_budget` remains.
-- Send `BuilderToRelay::PreviousTipReceiver` when needed to report the previous slot's tip receiver and block builder to the connector.
 
 ## Offers, DAGs, and scoring
 
 - Use `DagBuilder` to build the CSR dependency graph (`WireMiniBlockGraph`) from account read/write locks, and `TailChain` to build `GraphLink` edges for linked tail increments.
 - Reference orders forwarded by that relay for the target validator by `NodeOrderRef`. Include full bytes in `WireMiniblockV2::orders` (`BuilderOriginatedOrders`) for any builder-originated order or order sourced elsewhere; missing orders fail with `OfferError::UnknownOrders`.
-- Offers are ranked by `(MiniBlockReward::score(jito_tip_weight_bps), Reverse(execution_cost.unwrap_or(u64::MAX)))`. Higher reward wins; lower compute cost breaks ties. An equal-ranked offer replaces the current best only if it comes from the same builder.
+- Report actual simulated values expected on chain for `execution_cost`, `protocol_fees` (50% base fees plus priority fees), and raw `jito_tips` (>99.9% accuracy expected). Do not pre-scale `jito_tips` on the wire: the relay applies `ConnectorInfoV2::jito_tip_weight_bps` when ranking offers.
+- If selected, `builder_payment` creates an obligation for the builder to pay the validator. This is done via GBX, which handles settlement with the validator directly.
+- Offers are ranked by `(MiniBlockReward::score(jito_tip_weight_bps), Reverse(execution_cost))`. Higher reward wins; lower compute cost breaks ties. An equal-ranked offer replaces the current best only if it comes from the same builder.
 - Keep `execution_cost` within the round's `cost_budget` (`OfferError::OverBudget`).
-- Set `is_success` to one byte per graph node (`1` succeeded, `0` reverted), or leave it empty for an unsimulated fallback. Never mark a bundle node as reverting (`0`), or `offers::decode` rejects the mini-block.
+- Set `is_success` to one byte per graph node (`1` succeeded, `0` reverted). Never mark a bundle node as reverting (`0`), or `offers::decode` rejects the mini-block.
 
-## Constraints and marketplace rules
+## Validator constraints and marketplace rules
 
-- Enforce `filter_ofac` and `blacklisted_accounts` from `ConnectorInfoV2`.
-- Weight Jito tips using `jito_tip_weight_bps` from `ConnectorInfoV2`.
-- Validate `RelayToBuilder::OracleUpdate` (Maker Priority) against account state with `verify_oracle_update` (`crates/types/src/builder/oracle.rs`): aside from the fee payer (and read-only invoked programs or the instructions sysvar), every referenced account must exist, every writable account must be owned by the invoked oracle program with at least one written, and every read-only account must be owned by that program or the sysvar owner. Track the highest `seq` per written account (excluding the fee payer) across a GBX leader's slots, drop stale updates, and place held updates at the top of the block as documented at `https://docs.gravityblocks.xyz/marketplace-features/maker-priority`.
-- Enforce marketplace marker accounts (`jitodontfront`, `dontfront`, and staked vote accounts) as documented at `https://docs.gravityblocks.xyz/marketplace-features/marker-accounts`.
+- **Account filtering (`filter_ofac`, `blacklisted_accounts`):** Both fields in `ConnectorInfoV2` are per validator (`identity`). For a validator's slots, exclude any transaction (or bundle containing a transaction) that references an address in `blacklisted_accounts`. When `filter_ofac` is `true`, also exclude transactions referencing Solana addresses on the [OFAC SDN list](https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN_ADVANCED.XML) (refresh at least every 10 minutes).
+- **Jito tip weighting (`jito_tip_weight_bps`):** Scale Jito tips by `ConnectorInfoV2::jito_tip_weight_bps` / 10,000 when choosing transactions for a validator, matching `MiniBlockReward::score`.
+- **Maker priority (`RelayToBuilder::OracleUpdate`):** Upstream ingestion checks the registered signer, invoked program, compute limit, and fee, but does not have bank state to verify account owners. Before admitting or scheduling an `OracleUpdate` for a leader's slot, call `verify_oracle_update` (`crates/types/src/builder/oracle.rs`) against your current bank state (returning `Some(owner)` only for existing accounts with non-zero lamports, `None` otherwise) and drop any update that fails. For valid updates, track the highest `seq` per written account (excluding the fee payer) across a GBX leader's slots: keep a new update only if its `seq` is higher than previously seen for at least one written account, drop stale updates, and place held updates at the top of the block throughout the auction (see [`maker-priority`](https://docs.gravityblocks.xyz/marketplace-features/maker-priority)).
+- **Marker accounts:** Enforce `jitodontfront`, `dontfront`, and staked vote account opt-outs as documented at [`marker-accounts`](https://docs.gravityblocks.xyz/marketplace-features/marker-accounts).
