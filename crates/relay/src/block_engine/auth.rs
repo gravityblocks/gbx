@@ -252,8 +252,7 @@ impl AuthState {
         self.open_token(&self.keys.access, "access", token, now)
     }
 
-    /// The registered searcher a token sealed with `key` names. An expired
-    /// token is accepted with a warning.
+    /// The registered searcher an unexpired token sealed with `key` names.
     fn open_token(
         &self,
         key: &hmac::Key,
@@ -268,13 +267,13 @@ impl AuthState {
         }
         let now_secs = now.as_secs_u64();
         if expires_at_secs <= now_secs {
-            // TODO(rem): return `AuthError::TokenExpired`.
             warn!(
                 searcher = %pubkey,
                 kind,
                 expired_secs_ago = now_secs - expires_at_secs,
                 "searcher used an expired token"
             );
+            return Err(AuthError::TokenExpired);
         }
         Ok(pubkey)
     }
@@ -333,7 +332,6 @@ pub(super) enum AuthError {
     AuthorizationNotAscii,
     InvalidAuthFormat,
     InvalidToken,
-    #[expect(dead_code, reason = "expired tokens are accepted with a warning")]
     TokenExpired,
     Deregistered,
     UnexpectedRole,
@@ -564,20 +562,28 @@ mod tests {
         tokens(&mut auth, &searcher, peer(1), at(CHALLENGE_TTL_SECS - 1), &issued).unwrap();
     }
 
-    /// Expired tokens still open, tokens open only as their own kind, and
-    /// fail once their searcher is deregistered.
+    /// Tokens open only before they expire, only as their own kind, and fail
+    /// once their searcher is deregistered.
     #[test]
-    fn expired_tokens_open_and_tokens_keep_their_kind() {
+    fn tokens_expire_and_keep_their_kind() {
         let searcher = Keypair::new();
         let mut auth = state(&[&searcher]);
         let Tokens { access: access_token, refresh: refresh_token } =
             login(&mut auth, &searcher, at(0));
 
         assert_eq!(
-            access(&auth, &access_token.value, at(ACCESS_TOKEN_TTL_SECS)),
+            access(&auth, &access_token.value, at(ACCESS_TOKEN_TTL_SECS - 1)),
             Ok(searcher.pubkey())
         );
-        refresh(&mut auth, &refresh_token.value, peer(1), at(REFRESH_TOKEN_TTL_SECS)).unwrap();
+        assert_eq!(
+            access(&auth, &access_token.value, at(ACCESS_TOKEN_TTL_SECS)),
+            Err(AuthError::TokenExpired)
+        );
+        refresh(&mut auth, &refresh_token.value, peer(1), at(REFRESH_TOKEN_TTL_SECS - 1)).unwrap();
+        assert_eq!(
+            refresh(&mut auth, &refresh_token.value, peer(1), at(REFRESH_TOKEN_TTL_SECS)).err(),
+            Some(AuthError::TokenExpired)
+        );
         assert_eq!(access(&auth, &refresh_token.value, at(1)), Err(AuthError::InvalidToken));
         assert_eq!(
             refresh(&mut auth, &access_token.value, peer(1), at(1)).err(),
