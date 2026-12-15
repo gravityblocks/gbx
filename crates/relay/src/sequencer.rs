@@ -14,6 +14,7 @@ use gbx_types::{
         messages::{BuilderId, MiniBlockReward, OfferError, WireMiniBlockBudget},
         progress::SlotMessageV2,
     },
+    consts::{ALPENGLOW_FIRST_SLOT_BUFFER, MAX_ROUND_DURATION, SLOT_DURATION},
     wire::BatchExecutionResult,
 };
 use rustc_hash::FxHashMap;
@@ -24,7 +25,7 @@ use crate::{
     config::ConnectorConfig,
     offers::{ReceivedMiniBlock, StoredMiniBlock},
     rpc::{RpcUpdate, SlotBlockhash},
-    slot_tracker::{MAX_BLOCK_COST, SLOT_DURATION, SlotTracker},
+    slot_tracker::{MAX_BLOCK_COST, SlotTracker},
     telemetry::OfferOutcome,
 };
 
@@ -169,14 +170,6 @@ fn net_jito_weight(bps: u16) -> u16 {
 }
 
 const LEADER_WINDOW_SLOTS: u64 = 4;
-/// Alpenglow leaders finish their window this much early, all of it taken from
-/// the first slot (Agave `TIME_TO_COMPLETE_BLOCK_BROADCAST` +
-/// `BLOCK_PRODUCTION_BUFFER`).
-const ALPENGLOW_FIRST_SLOT_BUFFER: Nanos = Nanos::from_millis(56);
-/// A shortest round, half of one, and a round's margin fit a window's first
-/// slot, the shortest. The slot's round 0 runs before the slot starts.
-pub(crate) const MAX_ROUND_DURATION: Nanos =
-    Nanos((SLOT_DURATION.0 - ALPENGLOW_FIRST_SLOT_BUFFER.0) * 2 / 3);
 /// How late past its window's grid a leader's slot may be reported before we
 /// take the report as the slot's start.
 const MAX_LATE_SLOT_REPORT: Nanos = Nanos::from_millis(30);
@@ -204,31 +197,31 @@ impl Sequencer {
         pacing: Pacing,
         rpc_updates: rtrb::Consumer<RpcUpdate>,
     ) -> Self {
-        let leaders = connectors
-            .iter()
-            .map(|c| {
-                (c.identity, Leader {
-                    round_duration: c.round_duration,
-                    first_slot_round_duration: c
-                        .first_slot_round_duration
-                        .unwrap_or(c.round_duration),
-                    jito_tip_weight_bps_override: c.jito_tip_weight_bps,
-                    jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
-                    connected: false,
-                    slot_end: None,
-                    srtt: None,
-                })
-            })
-            .collect();
-        Self {
+        let mut sequencer = Self {
             slot_tracker: SlotTracker::new(),
-            leaders,
+            leaders: FxHashMap::default(),
             pacing,
             state: State::default(),
             rpc_updates,
             latest_blockhash: None,
             buf_pool: (0..BUF_POOL_SIZE).map(|_| Vec::with_capacity(BUF_BYTES)).collect(),
+        };
+        for c in connectors {
+            sequencer.add(c);
         }
+        sequencer
+    }
+
+    pub(crate) fn add(&mut self, c: &ConnectorConfig) {
+        self.leaders.insert(c.identity, Leader {
+            round_duration: c.round_duration,
+            first_slot_round_duration: c.first_slot_round_duration.unwrap_or(c.round_duration),
+            jito_tip_weight_bps_override: c.jito_tip_weight_bps,
+            jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
+            connected: false,
+            slot_end: None,
+            srtt: None,
+        });
     }
 
     pub(crate) fn round_duration(&self, identity: &Address, slot: u64) -> Duration {
@@ -756,7 +749,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::{config::ConnectorConfig, offers::decode, slot_tracker::EpochLeaders};
+    use crate::{
+        config::{ConnectorConfig, ValidatorTpuReceiver},
+        offers::decode,
+        slot_tracker::EpochLeaders,
+    };
 
     /// Just past a deadline.
     fn eps() -> Duration {
@@ -776,9 +773,7 @@ mod tests {
                 round_duration: Duration::from_millis(round_ms),
                 first_slot_round_duration: None,
                 disable_preconfs: false,
-                graph_increments: false,
-                tpu_receiver: None,
-                use_jito_receiver: false,
+                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
             }],
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: round_charge },
             rtrb::RingBuffer::new(1).1,

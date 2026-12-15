@@ -7,21 +7,21 @@ use std::{
     sync::Arc,
 };
 
-use flux::timing::Duration;
 use flux_network::tls::{
     ServerConfig,
     rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
+pub use gbx_common::registry::{
+    ConnectorConfig, Registry, TpuReceiverConfig, ValidatorTpuReceiver,
+};
 use gbx_common::{
     AlertWebhook, LoggingConfig, SecretString, env_string, load_config, rpc::RpcEndpoint,
 };
-use gbx_types::{builder::messages::BuilderId, tpu_receiver::MAX_TPU_RECEIVER_PORTS};
+use gbx_types::builder::messages::BuilderId;
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use solana_address::Address;
-
-use crate::sequencer::MAX_ROUND_DURATION;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -47,7 +47,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub clickhouse: Option<ClickhouseConfig>,
-    validators_path: PathBuf,
+    /// Resolved against the config file's directory on load.
+    pub(crate) validators_path: PathBuf,
     #[serde(skip_deserializing)]
     pub connectors: Vec<ConnectorConfig>,
     #[serde(skip_deserializing)]
@@ -111,12 +112,15 @@ impl ClickhouseConfig {
 impl Config {
     pub fn load(path: &str) -> Self {
         let mut config: Self = load_config(path);
-        // TODO: reload the registry when it changes, so adding a validator
-        // needs no restart.
-        let registry = Registry::load(&Path::new(path).with_file_name(&config.validators_path));
-        config.connectors = registry.validators;
-        config.tpu_receivers = registry.tpu_receivers;
+        config.validators_path = Path::new(path).with_file_name(&config.validators_path);
+        (config.tpu_receivers, config.connectors) =
+            Registry::load(&config.validators_path).into_parts();
         config
+    }
+
+    pub(crate) fn registry(&self) -> Registry {
+        Registry::new(self.tpu_receivers.clone(), self.connectors.clone())
+            .expect("validated at load")
     }
 
     pub fn take_rpc_endpoint(&mut self) -> eyre::Result<RpcEndpoint> {
@@ -170,49 +174,6 @@ struct GrpcTlsConfig {
     key_path: PathBuf,
 }
 
-/// `Duration` as whole milliseconds in config files.
-mod duration_ms {
-    use flux::timing::{Duration, Nanos};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        u64::deserialize(deserializer).map(Duration::from_millis)
-    }
-
-    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `with` signature
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        // Rounded: ticks don't convert back to exact nanos.
-        (Nanos::from(*duration).as_millis().round() as u64).serialize(serializer)
-    }
-}
-
-mod option_duration_ms {
-    use flux::timing::Duration;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Duration>, D::Error> {
-        Option::<u64>::deserialize(deserializer).map(|ms| ms.map(Duration::from_millis))
-    }
-
-    #[allow(clippy::ref_option)] // serde's `with` signature
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Option<Duration>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match duration {
-            Some(duration) => super::duration_ms::serialize(duration, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-}
-
 #[serde_as]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,110 +208,6 @@ impl AuctionPolicy {
             eyre::ensure!(
                 configured_validators.contains(validator),
                 "unknown auction validator identity: {validator}"
-            );
-        }
-        Ok(())
-    }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ConnectorConfig {
-    #[serde_as(as = "DisplayFromStr")]
-    pub identity: Address,
-    /// Count Jito tips in `MiniBlockV2` at this weight / 10000, overriding the
-    /// connector's own `jito_tip_weight_bps`.
-    #[serde(default)]
-    pub(crate) jito_tip_weight_bps: Option<u16>,
-    #[serde(rename = "round_duration_ms", with = "duration_ms")]
-    pub(crate) round_duration: Duration,
-    /// How long each round of the first slot of this leader's windows runs,
-    /// in place of `round_duration_ms`. Alpenglow shortens that slot.
-    #[serde(default, rename = "first_slot_round_duration_ms", with = "option_duration_ms")]
-    pub(crate) first_slot_round_duration: Option<Duration>,
-    /// Whether this leader's dispatched mini-blocks go unpreconfirmed.
-    #[serde(default)]
-    pub(crate) disable_preconfs: bool,
-    /// Whether this leader's connector takes `MiniBlockGraphIncrement`s: a
-    /// tail graph whose link extends the graphs already sent to it goes with
-    /// that link. Other graphs, and all graphs to other connectors, go as plain
-    /// `MiniBlockGraph`s.
-    #[serde(default)]
-    pub(crate) graph_increments: bool,
-    /// Unset: senders reach the validator's own TPU.
-    #[serde(default)]
-    pub(crate) tpu_receiver: Option<ValidatorTpuReceiver>,
-    #[serde(default)]
-    pub(crate) use_jito_receiver: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct ValidatorTpuReceiver {
-    /// Never reuse one: senders cache the address, so another validator on
-    /// it would be attributed their transactions. A freed index is safe only
-    /// once no sender has used it for a day.
-    pub(crate) port_index: u16,
-    /// The receiver `id` to advertise while it is up.
-    pub(crate) home: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct TpuReceiverConfig {
-    pub(crate) id: String,
-    /// where relays connect over TCP and UDP.
-    pub(crate) addr: SocketAddr,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct Registry {
-    #[serde(default)]
-    pub(crate) tpu_receivers: Vec<TpuReceiverConfig>,
-    #[serde(default)]
-    pub(crate) validators: Vec<ConnectorConfig>,
-}
-
-impl Registry {
-    pub(crate) fn load(path: &Path) -> Self {
-        let path = path.to_str().expect("registry path is UTF-8");
-        let registry: Self = load_config(path);
-        registry.validate().unwrap_or_else(|error| panic!("invalid registry at {path}: {error}"));
-        registry
-    }
-
-    fn validate(&self) -> eyre::Result<()> {
-        for (index, receiver) in self.tpu_receivers.iter().enumerate() {
-            eyre::ensure!(
-                self.tpu_receivers[..index]
-                    .iter()
-                    .all(|other| other.id != receiver.id && other.addr != receiver.addr),
-                "TPU receiver {}: duplicate id or addr",
-                receiver.id
-            );
-        }
-        for (index, validator) in self.validators.iter().enumerate() {
-            let identity = validator.identity;
-            eyre::ensure!(
-                self.validators[..index].iter().all(|other| other.identity != identity),
-                "duplicate validator: {identity}"
-            );
-            let Some(tpu) = &validator.tpu_receiver else { continue };
-            let port_index = tpu.port_index;
-            eyre::ensure!(
-                port_index < MAX_TPU_RECEIVER_PORTS,
-                "validator {identity}: port_index must be under {MAX_TPU_RECEIVER_PORTS}"
-            );
-            eyre::ensure!(
-                self.validators[..index].iter().all(|other| other
-                    .tpu_receiver
-                    .as_ref()
-                    .map(|t| t.port_index) !=
-                    Some(port_index)),
-                "validator {identity}: port_index {port_index} is taken"
-            );
-            eyre::ensure!(
-                self.tpu_receivers.iter().any(|receiver| receiver.id == tpu.home),
-                "validator {identity}: unknown TPU receiver {}",
-                tpu.home
             );
         }
         Ok(())
@@ -393,34 +250,6 @@ impl Config {
                 "duplicate preconf_addrs entry: {addr}"
             );
         }
-        for connector in &self.connectors {
-            eyre::ensure!(
-                (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION))
-                    .contains(&connector.round_duration),
-                "connector {}: round_duration_ms must be between 10 and {} inclusive",
-                connector.identity,
-                MAX_ROUND_DURATION.as_millis(),
-            );
-            eyre::ensure!(
-                connector.first_slot_round_duration.is_none_or(|duration| {
-                    (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION))
-                        .contains(&duration)
-                }),
-                "connector {}: first_slot_round_duration_ms must be between 10 and {} inclusive",
-                connector.identity,
-                MAX_ROUND_DURATION.as_millis(),
-            );
-            eyre::ensure!(
-                connector.jito_tip_weight_bps.is_none_or(|weight| weight <= 10_000),
-                "connector {}: jito_tip_weight_bps exceeds 10000",
-                connector.identity
-            );
-        }
-        eyre::ensure!(
-            !self.connectors.iter().any(|c| c.use_jito_receiver) ||
-                !self.jito_block_engines.is_empty(),
-            "use_jito_receiver needs jito_block_engines"
-        );
         for (index, host) in self.jito_block_engines.iter().enumerate() {
             eyre::ensure!(
                 !self.jito_block_engines[..index].contains(host),

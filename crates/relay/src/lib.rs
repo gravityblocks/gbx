@@ -19,6 +19,7 @@ mod offers;
 pub mod order_store;
 mod orders;
 mod preconf;
+pub mod registry;
 pub(crate) mod rpc;
 mod sequencer;
 mod slot_tracker;

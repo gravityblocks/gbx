@@ -13,6 +13,7 @@ use gbx_relay::{
     metrics,
     network::NetworkTile,
     order_store::{ORDER_STORE_CAPACITY, OrderStore},
+    registry::RegistryFeed,
     spine::RelaySpine,
 };
 use tracing::{info, warn};
@@ -50,6 +51,10 @@ fn main() {
     }
 
     let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
+    let (added_tx, added_rx) = rtrb::RingBuffer::new(4);
+    let (engine_added_tx, engine_added_rx) = rtrb::RingBuffer::new(4);
+    let engine_added_tx = config.block_engine.is_some().then_some(engine_added_tx);
+    let registry = RegistryFeed::new(&config, added_tx, engine_added_tx);
     if config.block_engine.is_some() {
         sync_migrations(&config);
     } else {
@@ -67,21 +72,21 @@ fn main() {
         }
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
         attach_tile(
-            GathererTile::new(instance_id.clone(), &config, order_store.reader()),
+            GathererTile::new(instance_id.clone(), &config, order_store.reader(), registry),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
 
         if let Some(engine) = config.block_engine.as_ref() {
             attach_tile(
-                GrpcTile::new(&config, order_store.reader()),
+                GrpcTile::new(&config, order_store.reader(), engine_added_rx),
                 spine,
                 TileConfig::new(engine.core, Some(ThreadNiceness::High)),
             );
         }
 
         attach_tile(
-            NetworkTile::new(&config, rpc_endpoint, control_rx, order_store),
+            NetworkTile::new(&config, rpc_endpoint, control_rx, added_rx, order_store),
             spine,
             TileConfig::new(config.network_core, Some(ThreadNiceness::High)),
         );

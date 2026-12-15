@@ -1,9 +1,8 @@
-use flux::timing::{Instant, Nanos};
+use flux::timing::Instant;
 use gbx_types::builder::progress::SlotMessageV2;
 use solana_address::Address;
 use tracing::warn;
 
-pub(crate) const SLOT_DURATION: Nanos = Nanos::from_millis(200);
 pub(crate) const MAX_BLOCK_COST: u64 = 50_000_000;
 
 pub(crate) struct EpochLeaders {

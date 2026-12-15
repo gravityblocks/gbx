@@ -1,7 +1,7 @@
-//! Subscribes to Jito's block engines as the validators of opted-in
-//! connectors while they are active here, and forwards their packets and
-//! bundles like the connectors forward their own. The connector signs each
-//! block engine's login challenge, and drops its own subscriptions meanwhile.
+//! Subscribes to Jito's block engines as each connector's validator while it
+//! is active here, and forwards its packets and bundles like the connectors
+//! forward their own. The connector signs each block engine's login
+//! challenge, and drops its own subscriptions meanwhile.
 //!
 //! One HTTP/2 connection per block engine carries every validator's calls:
 //! the access token goes with each call.
@@ -90,7 +90,6 @@ impl Login {
 }
 
 struct Validator {
-    connector: usize,
     identity: Address,
     /// The connector's session while it is active here. A new session gets
     /// fresh logins and is told the relay holds the subscriptions.
@@ -124,7 +123,8 @@ pub(crate) struct StreamMessage<'a> {
 pub(crate) struct JitoReceiver {
     tls: Arc<ClientConfig>,
     engines: Box<[BlockEngine]>,
-    validators: Box<[Validator]>,
+    /// By connector index.
+    validators: Vec<Validator>,
     calls: FxHashMap<Call, CallOwner>,
     /// Calls to cancel: the other stream of a subscription that ended.
     to_cancel: Vec<Call>,
@@ -136,21 +136,19 @@ pub(crate) struct JitoReceiver {
 }
 
 impl JitoReceiver {
+    /// None without block engines.
     pub(crate) fn new(hosts: &[String], connectors: &[ConnectorConfig]) -> Option<Self> {
-        let validators: Box<[Validator]> = connectors
+        if hosts.is_empty() {
+            return None;
+        }
+        let validators: Vec<Validator> = connectors
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.use_jito_receiver)
-            .map(|(connector, c)| Validator {
-                connector,
+            .map(|c| Validator {
                 identity: c.identity,
                 session: None,
                 logins: hosts.iter().map(|_| Login::new()).collect(),
             })
             .collect();
-        if validators.is_empty() {
-            return None;
-        }
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         let mut tls = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -173,11 +171,7 @@ impl JitoReceiver {
                 tokens_rpc: None,
             })
             .collect();
-        info!(
-            ?hosts,
-            validators = validators.len(),
-            "subscribing to Jito block engines for opted-in connectors"
-        );
+        info!(?hosts, validators = validators.len(), "subscribing to Jito block engines");
         Some(Self {
             tls: Arc::new(tls),
             engines,
@@ -189,6 +183,11 @@ impl JitoReceiver {
             scan: Repeater::every(Duration::from_millis(10)),
             request: Vec::with_capacity(256),
         })
+    }
+
+    pub(crate) fn add(&mut self, identity: Address) {
+        let logins = self.engines.iter().map(|_| Login::new()).collect();
+        self.validators.push(Validator { identity, session: None, logins });
     }
 
     pub(crate) fn tick(
@@ -204,17 +203,13 @@ impl JitoReceiver {
         self.resolve(now);
         for v in 0..self.validators.len() {
             let validator = &mut self.validators[v];
-            let session = connectors.infos[validator.connector]
-                .token
-                .filter(|_| sequencer.is_connected(&validator.identity));
+            let session =
+                connectors.infos[v].token.filter(|_| sequencer.is_connected(&validator.identity));
             let active = session.is_some();
             if session != validator.session {
                 validator.session = session;
                 info!(identity = %validator.identity, active, "Jito receiver: connector activity changed");
-                connectors.queue_to(
-                    validator.connector,
-                    RelayToConnector::BlockEngineSubscriptions(active),
-                );
+                connectors.queue_to(v, RelayToConnector::BlockEngineSubscriptions(active));
                 for login in &mut validator.logins {
                     for call in step_calls(&login.step).into_iter().flatten() {
                         client.cancel(call);
@@ -345,11 +340,7 @@ impl JitoReceiver {
         signature: &[u8; 64],
         now: Instant,
     ) {
-        let Some(v) = self.validators.iter().position(|v| v.connector == connector) else {
-            warn!(connector, "block engine challenge signature from a connector not opted in");
-            return;
-        };
-        let validator = &mut self.validators[v];
+        let validator = &mut self.validators[connector];
         let Some(e) = validator.logins.iter().position(
             |login| matches!(login.step, Step::Signing { challenge: pending, .. } if pending == challenge),
         ) else {
@@ -361,7 +352,7 @@ impl JitoReceiver {
             validator.logins[e].fail(now);
             return;
         }
-        self.signed.push((v, e, *signature));
+        self.signed.push((connector, e, *signature));
     }
 
     fn request_tokens(&mut self, client: &mut GrpcClient, now: Instant) {
@@ -463,7 +454,7 @@ impl JitoReceiver {
                         if let Ok(Some(challenge)) = decode_challenge(message) {
                             login.step = Step::Signing { challenge, since: now };
                             connectors.queue_to(
-                                validator.connector,
+                                owner.validator,
                                 RelayToConnector::BlockEngineChallenge(challenge),
                             );
                         } else {
@@ -484,7 +475,7 @@ impl JitoReceiver {
                     CallKind::Packets | CallKind::Bundles => {
                         login.backoff = MIN_RETRY;
                         return Some(StreamMessage {
-                            connector: validator.connector,
+                            connector: owner.validator,
                             source_uri: engine.source_uri,
                             bundles: matches!(owner.kind, CallKind::Bundles),
                             message,
