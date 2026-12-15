@@ -1,4 +1,5 @@
 mod metrics;
+pub mod registry;
 pub mod rpc;
 pub mod runtime;
 mod utils;

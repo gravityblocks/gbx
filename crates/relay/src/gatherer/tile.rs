@@ -9,6 +9,7 @@ use crate::{
     config::{ClickhouseConfig, Config},
     gatherer::clickhouse_data::{ClickhouseData, HEALTH_INFO_INTERVAL},
     order_store::OrderReader,
+    registry::RegistryFeed,
     spine::RelaySpine,
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
@@ -17,10 +18,11 @@ use crate::{
     },
 };
 
-/// With `[clickhouse]` configured, writes the network and block-engine tiles'
-/// telemetry there.
+/// Watches the validator registry and, with `[clickhouse]` configured, writes
+/// the network and block-engine tiles' telemetry there.
 pub struct GathererTile {
     clickhouse: Option<Clickhouse>,
+    registry: RegistryFeed,
 }
 
 struct Clickhouse {
@@ -31,10 +33,15 @@ struct Clickhouse {
 }
 
 impl GathererTile {
-    pub fn new(instance_id: String, config: &Config, orders: OrderReader) -> Self {
+    pub fn new(
+        instance_id: String,
+        config: &Config,
+        orders: OrderReader,
+        registry: RegistryFeed,
+    ) -> Self {
         let clickhouse =
             config.clickhouse.as_ref().map(|ch| Clickhouse::new(instance_id, ch, config, orders));
-        Self { clickhouse }
+        Self { clickhouse, registry }
     }
 }
 
@@ -66,6 +73,7 @@ impl Tile<RelaySpine> for GathererTile {
     fn loop_body(&mut self, adapter: &mut SpineAdapter<RelaySpine>) {
         // Before any consume, which overwrites it with each message's.
         let now = adapter.ingestion_t().internal();
+        self.registry.poll(now);
 
         if let Some(ch) = self.clickhouse.as_mut() {
             adapter.consume(|event: BlockEngineErrorTelemetry, _| {
