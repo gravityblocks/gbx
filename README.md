@@ -37,7 +37,8 @@ just lint   # fmt, clippy, typos, unused dependencies, tests
 ```
 
 The connector's [README](crates/connector/README.md) covers running it beside a
-validator.
+validator. See [docs/builder-integration.md](docs/builder-integration.md) for
+integrating a block builder.
 
 ## License
 
