@@ -62,7 +62,8 @@ struct Receiver {
 
 struct Validator {
     identity: Address,
-    opted_in: bool,
+    /// The relay sends its connector a receiver's address to advertise.
+    advertise: bool,
     /// The receivers to advertise, first choice first.
     receivers: Box<[usize]>,
     last_progress: Instant,
@@ -130,7 +131,7 @@ impl TpuReceivers {
                 let rest = (0..configs.len()).filter(|&idx| Some(idx) != first);
                 Validator {
                     identity: c.identity,
-                    opted_in: c.tpu_receiver.is_some(),
+                    advertise: c.tpu_receiver.as_ref().is_some_and(|tpu| tpu.advertise),
                     receivers: first.into_iter().chain(rest).collect(),
                     last_progress: now,
                     tpu_routed_here: false,
@@ -160,7 +161,7 @@ impl TpuReceivers {
 
     /// Connector `idx` became active here.
     pub(crate) fn on_activated(&mut self, idx: usize) {
-        if self.validators[idx].opted_in {
+        if self.validators[idx].advertise {
             self.tpu_addrs_due.push(idx);
         }
     }
@@ -348,7 +349,7 @@ impl TpuReceivers {
     }
 
     fn tpu_addrs_changed(&mut self) {
-        let opted_in = self.validators.iter().enumerate().filter(|(_, v)| v.opted_in);
-        self.tpu_addrs_due.extend(opted_in.map(|(idx, _)| idx));
+        let advertise = self.validators.iter().enumerate().filter(|(_, v)| v.advertise);
+        self.tpu_addrs_due.extend(advertise.map(|(idx, _)| idx));
     }
 }
