@@ -25,7 +25,7 @@ use crate::{
     config::ConnectorConfig,
     offers::{ReceivedMiniBlock, StoredMiniBlock},
     rpc::{RpcUpdate, SlotBlockhash},
-    slot_tracker::{MAX_BLOCK_COST, SlotTracker},
+    slot_tracker::{MAX_BLOCK_COST, SlotTracker, SlotView},
     telemetry::OfferOutcome,
 };
 
@@ -252,6 +252,10 @@ impl Sequencer {
 
     pub(crate) const fn current_slot(&self) -> u64 {
         self.slot_tracker.current_slot()
+    }
+
+    pub(crate) const fn slot_view(&self) -> &SlotView {
+        self.slot_tracker.current()
     }
 
     /// Where `identity` is in its leadership, if it is leading or about to.

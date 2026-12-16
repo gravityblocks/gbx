@@ -18,7 +18,7 @@ use crate::{
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
         ExecutionResultTelemetry, MarketTickTelemetry, MiniBlockOrderTelemetry, MiniBlockTelemetry,
-        RoundTelemetry, StreamedTxTelemetry, stored_signature,
+        RoundTelemetry, SlotInfoTelemetry, StreamedTxTelemetry, stored_signature,
     },
 };
 
@@ -28,6 +28,7 @@ const CONNECTOR_STATS_TABLE: &str = "connector_stats";
 const EXECUTION_RESULTS_TABLE: &str = "connector_execution_results";
 const HEALTH_INFO_TABLE: &str = "health_info";
 const MINI_BLOCK_EVENTS_TABLE: &str = "mini_block_events_v2";
+const SLOT_INFO_TABLE: &str = "slot_info";
 const STREAMED_TXS_TABLE: &str = "connector_ingested_orders";
 const TRANSACTIONS_TABLE: &str = "mini_block_transactions_v2";
 pub(super) const HEALTH_INFO_INTERVAL: Nanos = Nanos::from_secs(2);
@@ -47,6 +48,7 @@ flux_clickhouse::buffered_batch! {
         execution_results: ExecutionResultRow,
         health_info: HealthInfoRow,
         mini_block_events: MiniBlockEventRow,
+        slot_info: SlotInfoRow,
         streamed_txs: StreamedTxRow,
         transactions: TransactionRow,
     }
@@ -61,6 +63,7 @@ impl ClickhouseBatch {
             execution_results: buffered_table(EXECUTION_RESULTS_TABLE),
             health_info: buffered_table(HEALTH_INFO_TABLE),
             mini_block_events: buffered_table(MINI_BLOCK_EVENTS_TABLE),
+            slot_info: buffered_table(SLOT_INFO_TABLE),
             streamed_txs: buffered_table(STREAMED_TXS_TABLE),
             transactions: buffered_table(TRANSACTIONS_TABLE),
         }
@@ -72,6 +75,8 @@ pub(super) struct ClickhouseData {
     orders: OrderReader,
     order_bytes: Vec<u8>,
     pending: ClickhouseBatch,
+    /// The latest slot, written once the next slot dates its end.
+    current_slot: Option<SlotInfoTelemetry>,
     ch_client: ClickHouse,
     ch_network: Network,
 }
@@ -109,6 +114,7 @@ impl ClickhouseData {
             orders,
             order_bytes: Vec::new(),
             pending: ClickhouseBatch::new(),
+            current_slot: None,
             ch_client,
             ch_network,
         }
@@ -153,6 +159,20 @@ impl ClickhouseData {
             connector_identity: event.connector.to_string(),
             stat: event.name.as_str().to_owned(),
             value: event.value,
+        });
+    }
+
+    pub(super) fn new_slot_info(&mut self, event: &SlotInfoTelemetry) {
+        let Some(prev) = self.current_slot.replace(*event) else { return };
+        self.pending.slot_info.push(SlotInfoRow {
+            start_at: prev.started_at.0 as i64,
+            received_at: prev.received_at.0 as i64,
+            instance_id: self.instance_id.clone(),
+            slot: prev.slot,
+            leader: prev.leader.to_string(),
+            gbx: prev.gbx,
+            slot_duration_ms: event.started_at.saturating_sub(prev.started_at).as_millis_u64()
+                as u32,
         });
     }
 
@@ -394,6 +414,7 @@ impl ClickhouseData {
             (EXECUTION_RESULTS_TABLE, self.pending.execution_results.len()),
             (HEALTH_INFO_TABLE, self.pending.health_info.len()),
             (MINI_BLOCK_EVENTS_TABLE, self.pending.mini_block_events.len()),
+            (SLOT_INFO_TABLE, self.pending.slot_info.len()),
             (STREAMED_TXS_TABLE, self.pending.streamed_txs.len()),
             (TRANSACTIONS_TABLE, self.pending.transactions.len()),
         ] {
@@ -431,6 +452,17 @@ struct ConnectorStatRow {
     connector_identity: String,
     stat: String,
     value: u64,
+}
+
+#[derive(clickhouse::Row, serde::Serialize)]
+struct SlotInfoRow {
+    start_at: i64,
+    received_at: i64,
+    instance_id: String,
+    slot: u64,
+    leader: String,
+    gbx: bool,
+    slot_duration_ms: u32,
 }
 
 #[derive(clickhouse::Row, serde::Serialize)]

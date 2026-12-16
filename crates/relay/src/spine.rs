@@ -6,7 +6,7 @@ use crate::{
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
         ExecutionResultTelemetry, MiniBlockOrderTelemetry, MiniBlockTelemetry, RoundTelemetry,
-        StreamedTxTelemetry,
+        SlotInfoTelemetry, StreamedTxTelemetry,
     },
 };
 
@@ -23,6 +23,9 @@ pub struct RelaySpine {
 
     #[queue(size(2usize.pow(12)))]
     connector_stats: SpineQueue<ConnectorStatTelemetry>,
+
+    #[queue(size(2usize.pow(10)))]
+    slot_info: SpineQueue<SlotInfoTelemetry>,
 
     #[queue(size(2usize.pow(16)))]
     mini_block_telemetry: SpineQueue<MiniBlockTelemetry>,
