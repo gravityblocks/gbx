@@ -205,8 +205,8 @@ pub(crate) struct ConnectorStatTelemetry {
     pub(crate) value: u64,
 }
 
-/// The progress that started a slot on this relay: its leader's if the
-/// leader is a connector here, else the first connector's.
+/// A slot's progress that this relay records: the report that moved the relay
+/// to the slot, and the slot leader's first report of it.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub(crate) struct SlotInfoTelemetry {

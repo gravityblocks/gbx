@@ -274,6 +274,11 @@ impl Sequencer {
         self.leaders.get(identity).is_some_and(|leader| leader.connected)
     }
 
+    /// The last slot `identity`'s connector reported.
+    pub(crate) fn reported_slot(&self, identity: &Address) -> Option<u64> {
+        self.leaders.get(identity)?.slot_end.map(|(slot, _)| slot)
+    }
+
     /// `slot`'s leader, if its connector is active on this relay.
     pub(crate) fn leader_here(&self, slot: u64) -> Option<Address> {
         self.our_leader(slot).filter(|leader| self.is_connected(leader))
