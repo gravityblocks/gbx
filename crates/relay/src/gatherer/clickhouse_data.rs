@@ -75,6 +75,8 @@ pub(super) struct ClickhouseData {
     orders: OrderReader,
     order_bytes: Vec<u8>,
     pending: ClickhouseBatch,
+    /// The latest slot's row, written once the next slot dates its end.
+    current_slot: Option<SlotInfoRow>,
     ch_client: ClickHouse,
     ch_network: Network,
 }
@@ -112,6 +114,7 @@ impl ClickhouseData {
             orders,
             order_bytes: Vec::new(),
             pending: ClickhouseBatch::new(),
+            current_slot: None,
             ch_client,
             ch_network,
         }
@@ -160,15 +163,30 @@ impl ClickhouseData {
     }
 
     pub(super) fn new_slot_info(&mut self, event: &SlotInfoTelemetry) {
-        self.pending.slot_info.push(SlotInfoRow {
-            start_at: event.started_at.0 as i64,
+        let start_at = event.started_at.0 as i64;
+        if let Some(mut prev) = self.current_slot.take() {
+            if event.slot == prev.slot + 1 {
+                prev.slot_duration_ms =
+                    u32::try_from(start_at.saturating_sub(prev.start_at) / 1_000_000).ok();
+            }
+            self.pending.slot_info.push(prev);
+        }
+        self.current_slot = Some(SlotInfoRow {
+            start_at,
             received_at: event.received_at.0 as i64,
             instance_id: self.instance_id.clone(),
             slot: event.slot,
             leader: event.leader.to_string(),
             gbx: event.gbx,
-            slot_expected_duration_ms: event.expected_duration.as_millis_u64() as u32,
+            slot_duration_ms: None,
         });
+    }
+
+    /// Writes the latest slot's row, which no later slot dated.
+    pub(super) fn flush_slot_info(&mut self) {
+        if let Some(row) = self.current_slot.take() {
+            self.pending.slot_info.push(row);
+        }
     }
 
     pub(super) fn new_connector_handshake(&mut self, event: &ConnectorHandshakeTelemetry) {
@@ -457,7 +475,7 @@ struct SlotInfoRow {
     slot: u64,
     leader: String,
     gbx: bool,
-    slot_expected_duration_ms: u32,
+    slot_duration_ms: Option<u32>,
 }
 
 #[derive(clickhouse::Row, serde::Serialize)]

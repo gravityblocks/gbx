@@ -217,7 +217,6 @@ pub(crate) struct SlotInfoTelemetry {
     pub(crate) leader: Address,
     /// The leader's connector is active on this relay.
     pub(crate) gbx: bool,
-    pub(crate) expected_duration: Nanos,
 }
 
 /// An accepted connector session handshake, with the effective Jito tip

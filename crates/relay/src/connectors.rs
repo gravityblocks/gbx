@@ -657,7 +657,6 @@ impl State {
                         slot: view.slot,
                         leader: view.leader,
                         gbx: self.sequencer.leader_here(view.slot).is_some(),
-                        expected_duration: message.slot_expected_length,
                     });
                 }
                 self.events.extend(event);
