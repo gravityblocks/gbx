@@ -6,6 +6,7 @@ use flux::{
     timing::{Duration, Instant, Repeater},
 };
 use flux_network::Network;
+use solana_address::Address;
 use tracing::info;
 
 use super::{AuctionEvent, BlockEngine, MempoolOrder};
@@ -43,10 +44,11 @@ impl GrpcTile {
         config: &Config,
         orders: OrderReader,
         permissions_rx: rtrb::Consumer<PermissionSnapshot>,
+        added: rtrb::Consumer<Box<[Address]>>,
     ) -> Self {
         let engine_config = config.block_engine.as_ref().expect("BlockEngine config");
         let mut net = Network::default();
-        let engine = BlockEngine::new(&mut net, engine_config, &config.connectors);
+        let engine = BlockEngine::new(&mut net, engine_config, &config.connectors, added);
         let addrs = &config.preconf_addrs;
         let preconf = (!addrs.is_empty()).then(|| {
             info!(?addrs, "sending preconfirmations");
@@ -86,6 +88,7 @@ impl Tile<RelaySpine> for GrpcTile {
                 preconf.refresh(permissions.preconfs);
             }
         }
+        engine.take_added();
         lap.record(&mut self.stats.tick);
 
         if self.net.poll_with(|event| {

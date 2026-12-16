@@ -11,6 +11,7 @@ use crate::{
     gatherer::clickhouse_data::{ClickhouseData, HEALTH_INFO_INTERVAL},
     order_store::OrderReader,
     permissions::{PermissionReader, PermissionSnapshot},
+    registry::RegistryFeed,
     spine::RelaySpine,
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
@@ -19,12 +20,13 @@ use crate::{
     },
 };
 
-/// Shares one network poll between telemetry writes and relay permission
-/// reads.
+/// Watches the validator registry and shares one network poll between
+/// telemetry writes and relay permission reads.
 pub struct GathererTile {
     net: Network,
     permissions: Option<PermissionReader>,
     clickhouse: Option<Clickhouse>,
+    registry: RegistryFeed,
 }
 
 struct Clickhouse {
@@ -39,6 +41,7 @@ impl GathererTile {
         config: &Config,
         orders: OrderReader,
         permissions_tx: rtrb::Producer<PermissionSnapshot>,
+        registry: RegistryFeed,
     ) -> Self {
         let mut net = Network::default();
         let clickhouse =
@@ -46,7 +49,7 @@ impl GathererTile {
         let permissions = config.block_engine.as_ref().map(|engine| {
             PermissionReader::new(&mut net, &engine.postgres, &config.preconf_addrs, permissions_tx)
         });
-        Self { net, permissions, clickhouse }
+        Self { net, permissions, clickhouse, registry }
     }
 }
 
@@ -78,6 +81,7 @@ impl Tile<RelaySpine> for GathererTile {
     fn loop_body(&mut self, adapter: &mut SpineAdapter<RelaySpine>) {
         // Before any consume, which overwrites it with each message's.
         let now = adapter.ingestion_t().internal();
+        self.registry.poll(now);
 
         self.net.poll_with(|event| {
             if let Some(reader) = &mut self.permissions &&

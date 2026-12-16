@@ -54,6 +54,12 @@ const MAX_REQUEST_BYTES: usize = 1024;
 const PARTIAL_INPUT_TIMEOUT_SECS: u64 = 10;
 /// Concurrent connections accepted on each of the plaintext and TLS listeners.
 const MAX_CONNECTIONS: usize = 1024;
+/// Concurrent connections one peer address may hold on each listener, so a
+/// single address cannot fill `MAX_CONNECTIONS`.
+const MAX_CONNECTIONS_PER_IP: usize = 64;
+/// A connection with no call open this long gets GOAWAY and is closed once its
+/// accepted calls finish. An open subscription keeps its connection.
+const IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 
 mod auth;
 pub(crate) mod proto;
@@ -108,7 +114,10 @@ pub(crate) struct BlockEngine {
     buf: Vec<u8>,
     /// Each connector's identity and its transactions since the last flush, by
     /// connector index.
-    tx_batches: Box<[(Address, Vec<u8>)]>,
+    tx_batches: Vec<(Address, Vec<u8>)>,
+    /// The identities of connectors the registry added, in connector index
+    /// order.
+    added: rtrb::Consumer<Box<[Address]>>,
 }
 
 struct Service {
@@ -152,6 +161,7 @@ impl BlockEngine {
         net: &mut NetworkCore,
         config: &BlockEngineConfig,
         connectors: &[ConnectorConfig],
+        added: rtrb::Consumer<Box<[Address]>>,
     ) -> Self {
         let mut grpc = GrpcServer::new(net, GrpcConfig {
             max_message_size: MAX_REQUEST_BYTES,
@@ -161,7 +171,9 @@ impl BlockEngine {
         })
         .expect("failed to add BlockEngine group");
         grpc.set_partial_input_timeout(Duration::from_secs(PARTIAL_INPUT_TIMEOUT_SECS));
+        grpc.set_idle_timeout(Duration::from_secs(IDLE_TIMEOUT_SECS));
         grpc.set_max_connections(net, MAX_CONNECTIONS);
+        grpc.set_max_connections_per_ip(net, MAX_CONNECTIONS_PER_IP);
         grpc.listen(net, config.listen_addr).expect("failed to bind BlockEngine listener");
         info!(addr = %config.listen_addr, "BlockEngine gRPC listening");
         if let Some((addr, tls)) = config.load_grpc_tls() {
@@ -181,6 +193,15 @@ impl BlockEngine {
                 .iter()
                 .map(|c| (c.identity, Vec::with_capacity(MAX_BATCH_BYTES)))
                 .collect(),
+            added,
+        }
+    }
+
+    fn take_added(&mut self) {
+        while let Ok(added) = self.added.pop() {
+            let batches =
+                added.iter().map(|&identity| (identity, Vec::with_capacity(MAX_BATCH_BYTES)));
+            self.tx_batches.extend(batches);
         }
     }
 
@@ -268,6 +289,11 @@ impl BlockEngine {
 
     /// Streams `order`, whose transactions are `bytes`.
     pub(crate) fn on_order(&mut self, order: &MempoolOrder, bytes: &[u8], p: &RelaySpineProducers) {
+        if order.connector >= self.tx_batches.len() {
+            // Its connector was added since the loop started: the watcher
+            // queues an addition here before the network tile can see it.
+            self.take_added();
+        }
         let identity = self.tx_batches[order.connector].0;
         match Option::from(order.bundle_id) {
             None => {

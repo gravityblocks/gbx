@@ -20,6 +20,7 @@ pub mod order_store;
 mod orders;
 mod permissions;
 mod preconf;
+pub mod registry;
 pub(crate) mod rpc;
 mod sequencer;
 mod slot_tracker;
