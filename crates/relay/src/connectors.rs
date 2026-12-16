@@ -645,13 +645,17 @@ impl State {
                     receiver.on_progress(idx, now);
                 }
 
+                let prev_slot = self.sequencer.current_slot();
                 let (message, event) = self.sequencer.on_progress(&identity, now, progress);
                 self.builders.queue(&RelayToBuilder::ProgressV2 { identity, message });
-                p.produce(SlotInfoTelemetry {
-                    received_at: ingested_at,
-                    connector: identity,
-                    message,
-                });
+                if self.sequencer.current_slot() != prev_slot {
+                    p.produce(SlotInfoTelemetry {
+                        received_at: ingested_at,
+                        connector: identity,
+                        message,
+                        leader: self.sequencer.leader_here(message.slot_num) == Some(identity),
+                    });
+                }
                 self.events.extend(event);
             }
             // ReadyForTips should be handled relay/connector side. CrankBundle needs

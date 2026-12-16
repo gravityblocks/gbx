@@ -24,7 +24,7 @@ pub struct RelaySpine {
     #[queue(size(2usize.pow(12)))]
     connector_stats: SpineQueue<ConnectorStatTelemetry>,
 
-    #[queue(size(2usize.pow(14)))]
+    #[queue(size(2usize.pow(10)))]
     slot_info: SpineQueue<SlotInfoTelemetry>,
 
     #[queue(size(2usize.pow(16)))]

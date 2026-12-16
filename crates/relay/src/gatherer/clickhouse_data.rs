@@ -5,12 +5,10 @@ use flux::timing::Nanos;
 use flux_clickhouse::{BufferedTable, ClickHouse};
 use flux_network::Network;
 use gbx_types::{
-    BundleId, ExecutionResult, LeaderState, MiniBlockUuid,
+    BundleId, ExecutionResult, MiniBlockUuid,
     ffi_safety::FfiOption,
     wire::{BatchOrders, NodeOrderRef},
 };
-use rustc_hash::FxHashMap;
-use solana_address::Address;
 use tracing::error;
 
 use crate::{
@@ -77,17 +75,8 @@ pub(super) struct ClickhouseData {
     orders: OrderReader,
     order_bytes: Vec<u8>,
     pending: ClickhouseBatch,
-    connector_slots: FxHashMap<Address, ConnectorSlot>,
     ch_client: ClickHouse,
     ch_network: Network,
-}
-
-/// A connector's leader state, and its current slot's row, written once the
-/// next slot dates its end.
-#[derive(Default)]
-struct ConnectorSlot {
-    leader_state: LeaderState,
-    current: Option<SlotInfoRow>,
 }
 
 impl ClickhouseData {
@@ -123,7 +112,6 @@ impl ClickhouseData {
             orders,
             order_bytes: Vec::new(),
             pending: ClickhouseBatch::new(),
-            connector_slots: FxHashMap::default(),
             ch_client,
             ch_network,
         }
@@ -171,41 +159,17 @@ impl ClickhouseData {
         });
     }
 
-    /// One row per connector per slot. A repeated slot keeps its first row.
     pub(super) fn new_slot_info(&mut self, event: &SlotInfoTelemetry) {
         let msg = event.message;
-        let connector = self.connector_slots.entry(event.connector).or_default();
-        if connector.current.as_ref().is_some_and(|row| row.slot == msg.slot_num) {
-            return;
-        }
-        connector.leader_state.update(msg.slot_num, msg.next_leadership.into());
-        let start_at = msg.slot_start.0 as i64;
-        if let Some(mut prev) = connector.current.take() {
-            if msg.slot_num == prev.slot + 1 {
-                prev.slot_duration_ms =
-                    u32::try_from(start_at.saturating_sub(prev.start_at) / 1_000_000).ok();
-            }
-            self.pending.slot_info.push(prev);
-        }
-        connector.current = Some(SlotInfoRow {
-            start_at,
+        self.pending.slot_info.push(SlotInfoRow {
+            start_at: msg.slot_start.0 as i64,
             received_at: event.received_at.0 as i64,
             instance_id: self.instance_id.clone(),
-            connector_identity: event.connector.to_string(),
             slot: msg.slot_num,
-            state: connector.leader_state.into(),
-            slot_duration_ms: None,
+            connector_identity: event.connector.to_string(),
+            leader: event.leader,
             slot_expected_duration_ms: msg.slot_expected_length.as_millis_u64() as u32,
         });
-    }
-
-    /// Writes each connector's current slot row, which no later slot dated.
-    pub(super) fn flush_slot_info(&mut self) {
-        for connector in self.connector_slots.values_mut() {
-            if let Some(row) = connector.current.take() {
-                self.pending.slot_info.push(row);
-            }
-        }
     }
 
     pub(super) fn new_connector_handshake(&mut self, event: &ConnectorHandshakeTelemetry) {
@@ -491,10 +455,9 @@ struct SlotInfoRow {
     start_at: i64,
     received_at: i64,
     instance_id: String,
-    connector_identity: String,
     slot: u64,
-    state: u8,
-    slot_duration_ms: Option<u32>,
+    connector_identity: String,
+    leader: bool,
     slot_expected_duration_ms: u32,
 }
 

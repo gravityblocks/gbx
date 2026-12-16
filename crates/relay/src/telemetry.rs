@@ -205,7 +205,8 @@ pub(crate) struct ConnectorStatTelemetry {
     pub(crate) value: u64,
 }
 
-/// A connector's slot progress, as sent to builders.
+/// The progress that started a slot on this relay: its leader's if the
+/// leader is a connector here, else the first connector's.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub(crate) struct SlotInfoTelemetry {
@@ -213,6 +214,7 @@ pub(crate) struct SlotInfoTelemetry {
     #[type_hash(literal = "Address")]
     pub(crate) connector: Address,
     pub(crate) message: SlotMessageV2,
+    pub(crate) leader: bool,
 }
 
 /// An accepted connector session handshake, with the effective Jito tip

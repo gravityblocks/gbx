@@ -110,7 +110,6 @@ impl Tile<RelaySpine> for GathererTile {
     fn teardown(mut self, adapter: &mut SpineAdapter<RelaySpine>) {
         self.loop_body(adapter);
         let Some(mut ch) = self.clickhouse else { return };
-        ch.data.flush_slot_info();
         let deadline = Instant::now() + Nanos::from_secs(90);
         while !ch.data.is_empty() && Instant::now() < deadline {
             ch.data.tick();
