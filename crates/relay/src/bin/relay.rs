@@ -73,7 +73,7 @@ fn main() {
     spine.start(Some(panic_hook), Some(std::time::Duration::from_secs(1)), |spine| {
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
         attach_tile(
-            GathererTile::new(instance_id.clone(), &config, order_store.reader(), registry),
+            GathererTile::new(&instance_id, &config, &order_store.reader(), registry),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
@@ -99,19 +99,9 @@ fn main() {
 fn sync_migrations(targets: &[ClickhouseConfig]) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let mut tasks = tokio::task::JoinSet::new();
         for ch in targets {
-            let target = ch.target();
-            let client = ch.client();
-            tasks.spawn(async move {
-                if let Err(err) = gbx_relay::RELAY_MIGRATIONS.sync(&client).await {
-                    warn!(%target, %err, "migration sync failed");
-                }
-            });
-        }
-        while let Some(res) = tasks.join_next().await {
-            if let Err(err) = res {
-                warn!(%err, "migration sync task failed");
+            if let Err(err) = gbx_relay::RELAY_MIGRATIONS.sync(&ch.client()).await {
+                warn!(target = %ch.target(), %err, "migration sync failed");
             }
         }
     });

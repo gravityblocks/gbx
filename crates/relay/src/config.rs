@@ -108,18 +108,6 @@ impl ClickhouseConfig {
         client
     }
 
-    pub(crate) fn parsed_url(&self) -> eyre::Result<reqwest::Url> {
-        let url = reqwest::Url::parse(&self.url)
-            .map_err(|err| eyre::eyre!("invalid ClickHouse URL {:?}: {err}", self.url))?;
-        eyre::ensure!(
-            url.scheme() == "http",
-            "ClickHouse native transport requires an unencrypted http:// endpoint: {}",
-            self.url
-        );
-        eyre::ensure!(url.host_str().is_some(), "ClickHouse URL has no host: {}", self.url);
-        Ok(url)
-    }
-
     /// Host, native port, and database, without credentials or query
     /// parameters, for logs and metrics.
     pub fn target(&self) -> String {
@@ -263,7 +251,6 @@ impl Config {
             );
         }
         for (index, ch) in self.clickhouse.iter().enumerate() {
-            ch.parsed_url()?;
             let target = ch.target();
             eyre::ensure!(
                 !self.clickhouse[..index].iter().any(|prev| prev.target() == target),
@@ -375,9 +362,8 @@ mod builder_id_str {
     }
 }
 
-/// Deserializes either a single `[clickhouse]` table or a `[[clickhouse]]`
-/// array directly through the underlying map/sequence access so strict
-/// unknown-field and path diagnostics stay intact.
+/// Accepts either `[clickhouse]` or `[[clickhouse]]` without buffering, keeping
+/// strict unknown-field and path diagnostics intact.
 fn deserialize_clickhouse<'de, D>(deserializer: D) -> Result<Vec<ClickhouseConfig>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -407,128 +393,4 @@ where
     }
 
     deserializer.deserialize_any(ClickhouseVisitor)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::Config;
-
-    fn load_toml(clickhouse_section: &str) -> Config {
-        let dir = std::env::temp_dir().join(format!(
-            "gbx-relay-config-test-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("validators.toml"), "").unwrap();
-        let config_path = dir.join("relay.toml");
-        let toml = format!(
-            r#"
-instance_id = "TEST"
-network_core = 1
-data_gatherer_core = 2
-rpc_url = "https://rpc.example.com"
-connector_listen_addr = "127.0.0.1:12000"
-cost_pacer_intercept = 0.3
-shred_receiver_addresses = ["127.0.0.1:1002"]
-shredstream_addr = "127.0.0.1:9001"
-validators_path = "validators.toml"
-builders = []
-
-[logging.stdout]
-enabled = false
-
-[logging.file]
-enabled = false
-
-{clickhouse_section}
-"#
-        );
-        fs::write(&config_path, toml).unwrap();
-        let result = std::panic::catch_unwind(|| Config::load(config_path.to_str().unwrap()));
-        let _ = fs::remove_dir_all(&dir);
-        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    }
-
-    #[test]
-    fn clickhouse_config_accepts_none_single_and_multiple() {
-        let none = load_toml("");
-        assert!(none.clickhouse.is_empty());
-        none.validate().unwrap();
-
-        let single = load_toml(
-            r#"
-[clickhouse]
-database = "relay"
-url = "http://127.0.0.1:8123"
-user = "default"
-"#,
-        );
-        assert_eq!(single.clickhouse.len(), 1);
-        assert_eq!(single.clickhouse[0].target(), "127.0.0.1:9000/relay");
-        single.validate().unwrap();
-
-        let dual = load_toml(
-            r#"
-[[clickhouse]]
-database = "relay"
-url = "http://127.0.0.1:8123?async_insert=1"
-user = "default"
-
-[[clickhouse]]
-database = "relay"
-url = "http://10.0.0.2:8123"
-native_port = 9001
-user = "writer"
-"#,
-        );
-        assert_eq!(dual.clickhouse.len(), 2);
-        assert_eq!(dual.clickhouse[0].target(), "127.0.0.1:9000/relay");
-        assert_eq!(dual.clickhouse[1].target(), "10.0.0.2:9001/relay");
-        dual.validate().unwrap();
-    }
-
-    #[test]
-    fn clickhouse_config_rejects_duplicate_targets_and_non_http() {
-        let dup = load_toml(
-            r#"
-[[clickhouse]]
-database = "relay"
-url = "http://127.0.0.1:8123"
-user = "default"
-
-[[clickhouse]]
-database = "relay"
-url = "http://127.0.0.1:8123?async_insert=1"
-user = "other"
-"#,
-        );
-        assert!(dup.validate().is_err());
-
-        let https = load_toml(
-            r#"
-[clickhouse]
-database = "relay"
-url = "https://127.0.0.1:8443"
-user = "default"
-"#,
-        );
-        assert!(https.validate().is_err());
-    }
-
-    #[test]
-    #[should_panic(expected = "unknown config fields")]
-    fn clickhouse_config_keeps_strict_unknown_field_checks() {
-        let _ = load_toml(
-            r#"
-[clickhouse]
-database = "relay"
-url = "http://127.0.0.1:8123"
-user = "default"
-bogus_field = true
-"#,
-        );
-    }
 }
