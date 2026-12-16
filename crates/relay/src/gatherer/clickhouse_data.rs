@@ -71,6 +71,7 @@ impl ClickhouseBatch {
 }
 
 pub(super) struct ClickhouseData {
+    target: String,
     instance_id: String,
     orders: OrderReader,
     order_bytes: Vec<u8>,
@@ -110,6 +111,7 @@ impl ClickhouseData {
         let mut ch_network = Network::default();
         ch_client.connect(&mut ch_network);
         Self {
+            target: ch_config.target(),
             instance_id,
             orders,
             order_bytes: Vec::new(),
@@ -120,13 +122,18 @@ impl ClickhouseData {
         }
     }
 
+    pub(super) fn target(&self) -> &str {
+        &self.target
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
     pub(super) fn tick(&mut self) {
+        let target = self.target.as_str();
         self.pending.flush(&mut self.ch_client, |table, err| {
-            error!(?err, table, "failed to encode clickhouse row; dropping row");
+            error!(?err, target, table, "failed to encode clickhouse row; dropping row");
         });
         self.ch_network.poll_with(|event| {
             self.ch_client.on_event(&event);
@@ -135,7 +142,10 @@ impl ClickhouseData {
             if let Some(table) = self.pending.on_result(id, &result) &&
                 let Err(err) = result
             {
-                error!(?err, table, "failed to insert clickhouse rows; retaining for retry");
+                error!(
+                    ?err,
+                    target, table, "failed to insert clickhouse rows; retaining for retry"
+                );
             }
         });
     }
@@ -418,7 +428,9 @@ impl ClickhouseData {
             (STREAMED_TXS_TABLE, self.pending.streamed_txs.len()),
             (TRANSACTIONS_TABLE, self.pending.transactions.len()),
         ] {
-            CLICKHOUSE_PENDING_ROWS.with_label_values(&[table]).set(len as i64);
+            CLICKHOUSE_PENDING_ROWS
+                .with_label_values(&[self.target.as_str(), table])
+                .set(len as i64);
         }
     }
 }

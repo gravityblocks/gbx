@@ -18,10 +18,10 @@ use crate::{
     },
 };
 
-/// Watches the validator registry and, with `[clickhouse]` configured, writes
-/// the network and block-engine tiles' telemetry there.
+/// Watches the validator registry and, with `[clickhouse]` or `[[clickhouse]]`
+/// configured, writes the network and block-engine tiles' telemetry there.
 pub struct GathererTile {
-    clickhouse: Option<Clickhouse>,
+    clickhouses: Vec<Clickhouse>,
     registry: RegistryFeed,
 }
 
@@ -34,14 +34,17 @@ struct Clickhouse {
 
 impl GathererTile {
     pub fn new(
-        instance_id: String,
+        instance_id: &str,
         config: &Config,
-        orders: OrderReader,
+        orders: &OrderReader,
         registry: RegistryFeed,
     ) -> Self {
-        let clickhouse =
-            config.clickhouse.as_ref().map(|ch| Clickhouse::new(instance_id, ch, config, orders));
-        Self { clickhouse, registry }
+        let clickhouses = config
+            .clickhouse
+            .iter()
+            .map(|ch| Clickhouse::new(instance_id.to_owned(), ch, config, orders.clone()))
+            .collect();
+        Self { clickhouses, registry }
     }
 }
 
@@ -75,48 +78,77 @@ impl Tile<RelaySpine> for GathererTile {
         let now = adapter.ingestion_t().internal();
         self.registry.poll(now);
 
-        if let Some(ch) = self.clickhouse.as_mut() {
+        if !self.clickhouses.is_empty() {
             adapter.consume(|event: BlockEngineErrorTelemetry, _| {
-                ch.data.new_block_engine_error(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_block_engine_error(&event);
+                }
             });
             adapter.consume(|event: ConnectorHandshakeTelemetry, _| {
-                ch.data.new_connector_handshake(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_connector_handshake(&event);
+                }
             });
             adapter.consume(|event: ConnectorStatTelemetry, _| {
-                ch.data.new_connector_stat(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_connector_stat(&event);
+                }
             });
             adapter.consume(|event: SlotInfoTelemetry, _| {
-                ch.data.new_slot_info(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_slot_info(&event);
+                }
             });
             adapter.consume(|event: MiniBlockTelemetry, _| {
-                ch.data.new_mini_block_event(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_mini_block_event(&event);
+                }
             });
             adapter.consume(|event: RoundTelemetry, _| {
-                ch.data.new_round_event(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_round_event(&event);
+                }
             });
             adapter.consume(|order: MiniBlockOrderTelemetry, _| {
-                ch.data.new_mini_block_order(&order);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_mini_block_order(&order);
+                }
             });
             adapter.consume(|tx: StreamedTxTelemetry, _| {
-                ch.data.new_streamed_tx(&tx);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_streamed_tx(&tx);
+                }
             });
             adapter.consume(|event: ExecutionResultTelemetry, _| {
-                ch.data.new_execution_result(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_execution_result(&event);
+                }
             });
-            ch.poll(now);
+            for ch in &mut self.clickhouses {
+                ch.poll(now);
+            }
         }
     }
 
     fn teardown(mut self, adapter: &mut SpineAdapter<RelaySpine>) {
         self.loop_body(adapter);
-        let Some(mut ch) = self.clickhouse else { return };
+        if self.clickhouses.is_empty() {
+            return;
+        }
         let deadline = Instant::now() + Nanos::from_secs(90);
-        while !ch.data.is_empty() && Instant::now() < deadline {
-            ch.data.tick();
+        while self.clickhouses.iter().any(|ch| !ch.data.is_empty()) && Instant::now() < deadline {
+            for ch in &mut self.clickhouses {
+                ch.data.tick();
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if !ch.data.is_empty() {
-            error!("gatherer stopped with unflushed clickhouse rows");
+        for ch in &self.clickhouses {
+            if !ch.data.is_empty() {
+                error!(
+                    target = ch.data.target(),
+                    "gatherer stopped with unflushed clickhouse rows"
+                );
+            }
         }
     }
 }

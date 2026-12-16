@@ -88,6 +88,9 @@ enabled = false
 level = "info"
 max_days = 30
 
+# Use [clickhouse] for one target, or repeat [[clickhouse]] to dual-write
+# telemetry to multiple databases. When [block_engine] is enabled, registered
+# searchers are read from the first entry.
 [clickhouse]
 # The migrations create their tables in this database; create it before the first start.
 database = "relay"
