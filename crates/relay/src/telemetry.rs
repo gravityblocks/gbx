@@ -8,6 +8,7 @@ use gbx_types::{
     BundleId, MiniBlockUuid,
     builder::{
         messages::{BuilderId, MiniBlockReward, OfferError},
+        progress::SlotMessageV2,
         wire_view::GraphView,
     },
     consts::MAX_TXS_PER_MESSAGE,
@@ -202,6 +203,16 @@ pub(crate) struct ConnectorStatTelemetry {
     pub(crate) connector: Address,
     pub(crate) name: ArrayStr<32>,
     pub(crate) value: u64,
+}
+
+/// A connector's slot progress, as sent to builders.
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub(crate) struct SlotInfoTelemetry {
+    pub(crate) received_at: Nanos,
+    #[type_hash(literal = "Address")]
+    pub(crate) connector: Address,
+    pub(crate) message: SlotMessageV2,
 }
 
 /// An accepted connector session handshake, with the effective Jito tip

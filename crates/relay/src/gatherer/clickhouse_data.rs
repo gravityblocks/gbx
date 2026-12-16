@@ -5,10 +5,12 @@ use flux::timing::Nanos;
 use flux_clickhouse::{BufferedTable, ClickHouse};
 use flux_network::Network;
 use gbx_types::{
-    BundleId, ExecutionResult, MiniBlockUuid,
+    BundleId, ExecutionResult, LeaderState, MiniBlockUuid,
     ffi_safety::FfiOption,
     wire::{BatchOrders, NodeOrderRef},
 };
+use rustc_hash::FxHashMap;
+use solana_address::Address;
 use tracing::error;
 
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
         ExecutionResultTelemetry, MarketTickTelemetry, MiniBlockOrderTelemetry, MiniBlockTelemetry,
-        RoundTelemetry, StreamedTxTelemetry, stored_signature,
+        RoundTelemetry, SlotInfoTelemetry, StreamedTxTelemetry, stored_signature,
     },
 };
 
@@ -28,6 +30,7 @@ const CONNECTOR_STATS_TABLE: &str = "connector_stats";
 const EXECUTION_RESULTS_TABLE: &str = "connector_execution_results";
 const HEALTH_INFO_TABLE: &str = "health_info";
 const MINI_BLOCK_EVENTS_TABLE: &str = "mini_block_events_v2";
+const SLOT_INFO_TABLE: &str = "slot_info";
 const STREAMED_TXS_TABLE: &str = "connector_ingested_orders";
 const TRANSACTIONS_TABLE: &str = "mini_block_transactions_v2";
 pub(super) const HEALTH_INFO_INTERVAL: Nanos = Nanos::from_secs(2);
@@ -47,6 +50,7 @@ flux_clickhouse::buffered_batch! {
         execution_results: ExecutionResultRow,
         health_info: HealthInfoRow,
         mini_block_events: MiniBlockEventRow,
+        slot_info: SlotInfoRow,
         streamed_txs: StreamedTxRow,
         transactions: TransactionRow,
     }
@@ -61,6 +65,7 @@ impl ClickhouseBatch {
             execution_results: buffered_table(EXECUTION_RESULTS_TABLE),
             health_info: buffered_table(HEALTH_INFO_TABLE),
             mini_block_events: buffered_table(MINI_BLOCK_EVENTS_TABLE),
+            slot_info: buffered_table(SLOT_INFO_TABLE),
             streamed_txs: buffered_table(STREAMED_TXS_TABLE),
             transactions: buffered_table(TRANSACTIONS_TABLE),
         }
@@ -72,8 +77,17 @@ pub(super) struct ClickhouseData {
     orders: OrderReader,
     order_bytes: Vec<u8>,
     pending: ClickhouseBatch,
+    connector_slots: FxHashMap<Address, ConnectorSlot>,
     ch_client: ClickHouse,
     ch_network: Network,
+}
+
+/// A connector's leader state, and its current slot's row, written once the
+/// next slot dates its end.
+#[derive(Default)]
+struct ConnectorSlot {
+    leader_state: LeaderState,
+    current: Option<SlotInfoRow>,
 }
 
 impl ClickhouseData {
@@ -109,6 +123,7 @@ impl ClickhouseData {
             orders,
             order_bytes: Vec::new(),
             pending: ClickhouseBatch::new(),
+            connector_slots: FxHashMap::default(),
             ch_client,
             ch_network,
         }
@@ -154,6 +169,43 @@ impl ClickhouseData {
             stat: event.name.as_str().to_owned(),
             value: event.value,
         });
+    }
+
+    /// One row per connector per slot. A repeated slot keeps its first row.
+    pub(super) fn new_slot_info(&mut self, event: &SlotInfoTelemetry) {
+        let msg = event.message;
+        let connector = self.connector_slots.entry(event.connector).or_default();
+        if connector.current.as_ref().is_some_and(|row| row.slot == msg.slot_num) {
+            return;
+        }
+        connector.leader_state.update(msg.slot_num, msg.next_leadership.into());
+        let start_at = msg.slot_start.0 as i64;
+        if let Some(mut prev) = connector.current.take() {
+            if msg.slot_num == prev.slot + 1 {
+                prev.slot_duration_ms =
+                    u32::try_from(start_at.saturating_sub(prev.start_at) / 1_000_000).ok();
+            }
+            self.pending.slot_info.push(prev);
+        }
+        connector.current = Some(SlotInfoRow {
+            start_at,
+            received_at: event.received_at.0 as i64,
+            instance_id: self.instance_id.clone(),
+            connector_identity: event.connector.to_string(),
+            slot: msg.slot_num,
+            state: connector.leader_state.into(),
+            slot_duration_ms: None,
+            slot_expected_duration_ms: msg.slot_expected_length.as_millis_u64() as u32,
+        });
+    }
+
+    /// Writes each connector's current slot row, which no later slot dated.
+    pub(super) fn flush_slot_info(&mut self) {
+        for connector in self.connector_slots.values_mut() {
+            if let Some(row) = connector.current.take() {
+                self.pending.slot_info.push(row);
+            }
+        }
     }
 
     pub(super) fn new_connector_handshake(&mut self, event: &ConnectorHandshakeTelemetry) {
@@ -394,6 +446,7 @@ impl ClickhouseData {
             (EXECUTION_RESULTS_TABLE, self.pending.execution_results.len()),
             (HEALTH_INFO_TABLE, self.pending.health_info.len()),
             (MINI_BLOCK_EVENTS_TABLE, self.pending.mini_block_events.len()),
+            (SLOT_INFO_TABLE, self.pending.slot_info.len()),
             (STREAMED_TXS_TABLE, self.pending.streamed_txs.len()),
             (TRANSACTIONS_TABLE, self.pending.transactions.len()),
         ] {
@@ -431,6 +484,18 @@ struct ConnectorStatRow {
     connector_identity: String,
     stat: String,
     value: u64,
+}
+
+#[derive(clickhouse::Row, serde::Serialize)]
+struct SlotInfoRow {
+    start_at: i64,
+    received_at: i64,
+    instance_id: String,
+    connector_identity: String,
+    slot: u64,
+    state: u8,
+    slot_duration_ms: Option<u32>,
+    slot_expected_duration_ms: u32,
 }
 
 #[derive(clickhouse::Row, serde::Serialize)]

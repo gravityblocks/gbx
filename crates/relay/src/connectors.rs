@@ -28,7 +28,7 @@ use crate::{
     orders::Order,
     sequencer::Sequencer,
     spine::RelaySpineProducers,
-    telemetry::{self, ConnectorHandshakeTelemetry, ConnectorStatTelemetry},
+    telemetry::{self, ConnectorHandshakeTelemetry, ConnectorStatTelemetry, SlotInfoTelemetry},
     tpu_receiver::TpuReceivers,
 };
 
@@ -647,6 +647,11 @@ impl State {
 
                 let (message, event) = self.sequencer.on_progress(&identity, now, progress);
                 self.builders.queue(&RelayToBuilder::ProgressV2 { identity, message });
+                p.produce(SlotInfoTelemetry {
+                    received_at: ingested_at,
+                    connector: identity,
+                    message,
+                });
                 self.events.extend(event);
             }
             // ReadyForTips should be handled relay/connector side. CrankBundle needs
