@@ -14,7 +14,7 @@ use crate::{
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
         ExecutionResultTelemetry, MiniBlockOrderTelemetry, MiniBlockTelemetry, RoundTelemetry,
-        StreamedTxTelemetry,
+        SlotInfoTelemetry, StreamedTxTelemetry,
     },
 };
 
@@ -92,6 +92,11 @@ impl Tile<RelaySpine> for GathererTile {
             adapter.consume(|event: ConnectorStatTelemetry, _| {
                 for ch in &mut self.clickhouses {
                     ch.data.new_connector_stat(&event);
+                }
+            });
+            adapter.consume(|event: SlotInfoTelemetry, _| {
+                for ch in &mut self.clickhouses {
+                    ch.data.new_slot_info(&event);
                 }
             });
             adapter.consume(|event: MiniBlockTelemetry, _| {
