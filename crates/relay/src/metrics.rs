@@ -52,12 +52,13 @@ pub(crate) static NETWORK_STATUS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Rows buffered for `ClickHouse`, including the batch in flight, by `table`.
+/// Rows buffered for `ClickHouse`, including the batch in flight, by `target`
+/// and `table`.
 pub(crate) static CLICKHOUSE_PENDING_ROWS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     prometheus::register_int_gauge_vec_with_registry!(
         "clickhouse_pending_rows",
         "rows buffered for clickhouse, including the batch in flight",
-        &["table"],
+        &["target", "table"],
         REGISTRY
     )
     .unwrap()

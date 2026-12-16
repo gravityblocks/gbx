@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use flux::{
     spine::SpineAdapter,
     tile::Tile,
@@ -6,7 +8,7 @@ use flux::{
 use tracing::error;
 
 use crate::{
-    config::{ClickhouseConfig, Config},
+    config::Config,
     gatherer::clickhouse_data::{ClickhouseData, HEALTH_INFO_INTERVAL},
     order_store::OrderReader,
     registry::RegistryFeed,
@@ -18,8 +20,8 @@ use crate::{
     },
 };
 
-/// Watches the validator registry and, with `[clickhouse]` configured, writes
-/// the network and block-engine tiles' telemetry there.
+/// Watches the validator registry and, with `[clickhouse]` or `[[clickhouse]]`
+/// configured, writes the network and block-engine tiles' telemetry there.
 pub struct GathererTile {
     clickhouse: Option<Clickhouse>,
     registry: RegistryFeed,
@@ -28,7 +30,7 @@ pub struct GathererTile {
 struct Clickhouse {
     started_at: Nanos,
     last_health_flush: Instant,
-    config_json: String,
+    config_json: Arc<str>,
     data: ClickhouseData,
 }
 
@@ -40,29 +42,24 @@ impl GathererTile {
         registry: RegistryFeed,
     ) -> Self {
         let clickhouse =
-            config.clickhouse.as_ref().map(|ch| Clickhouse::new(instance_id, ch, config, orders));
+            (!config.clickhouse.is_empty()).then(|| Clickhouse::new(instance_id, config, orders));
         Self { clickhouse, registry }
     }
 }
 
 impl Clickhouse {
-    fn new(
-        instance_id: String,
-        ch_config: &ClickhouseConfig,
-        config: &Config,
-        orders: OrderReader,
-    ) -> Self {
+    fn new(instance_id: String, config: &Config, orders: OrderReader) -> Self {
         Self {
             started_at: Nanos::now(),
             last_health_flush: Instant::now(),
-            config_json: serde_json::to_string(config).unwrap_or_default(),
-            data: ClickhouseData::new(instance_id, ch_config, orders),
+            config_json: Arc::from(serde_json::to_string(config).unwrap_or_default()),
+            data: ClickhouseData::new(instance_id, &config.clickhouse, orders),
         }
     }
 
     fn poll(&mut self, now: Instant) {
         if now.elapsed_since(self.last_health_flush) >= Duration::from(HEALTH_INFO_INTERVAL) {
-            self.data.new_health_info(self.started_at, self.config_json.clone());
+            self.data.new_health_info(self.started_at, Arc::clone(&self.config_json));
             self.last_health_flush = now;
         }
         self.data.tick();
@@ -112,8 +109,9 @@ impl Tile<RelaySpine> for GathererTile {
             ch.data.tick();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if !ch.data.is_empty() {
-            error!("gatherer stopped with unflushed clickhouse rows");
+        let unflushed = ch.data.unflushed_targets();
+        if !unflushed.is_empty() {
+            error!(targets = ?unflushed, "gatherer stopped with unflushed clickhouse rows");
         }
     }
 }

@@ -8,7 +8,7 @@ use gbx_common::{init_tracing_log, panic_hook};
 use gbx_relay::{
     admin::{self, ControlMessage},
     block_engine::GrpcTile,
-    config::Config,
+    config::{ClickhouseConfig, Config},
     gatherer::GathererTile,
     metrics,
     network::NetworkTile,
@@ -55,9 +55,15 @@ fn main() {
     let (engine_added_tx, engine_added_rx) = rtrb::RingBuffer::new(4);
     let engine_added_tx = config.block_engine.is_some().then_some(engine_added_tx);
     let registry = RegistryFeed::new(&config, added_tx, engine_added_tx);
-    if config.block_engine.is_some() {
-        sync_migrations(&config);
+    if config.clickhouse.is_empty() {
+        warn!("clickhouse write disabled; telemetry will be lost");
     } else {
+        sync_migrations(&config.clickhouse);
+        for ch in &config.clickhouse {
+            info!(target = %ch.target(), "writing telemetry to clickhouse");
+        }
+    }
+    if config.block_engine.is_none() {
         info!("BlockEngine disabled");
     }
     spawn_http_servers(config.metrics_listen_addr(), config.admin_listen_addr(), control_tx);
@@ -65,11 +71,6 @@ fn main() {
     let spine = RelaySpine::new(None);
     let panic_hook = panic_hook(&instance_id, webhook_url);
     spine.start(Some(panic_hook), Some(std::time::Duration::from_secs(1)), |spine| {
-        if let Some(ch) = config.clickhouse.as_ref() {
-            info!(db = ch.database, "writing telemetry to clickhouse");
-        } else {
-            warn!("clickhouse write disabled; telemetry will be lost");
-        }
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
         attach_tile(
             GathererTile::new(instance_id.clone(), &config, order_store.reader(), registry),
@@ -93,13 +94,27 @@ fn main() {
     });
 }
 
-/// Brings `ClickHouse` up to date before the `BlockEngine` reads its searchers.
-fn sync_migrations(config: &Config) {
-    let ch = config.clickhouse.as_ref().expect("validated ClickHouse config");
+/// Brings configured `ClickHouse` databases up to date before telemetry writes
+/// or `BlockEngine` searcher reads start.
+fn sync_migrations(targets: &[ClickhouseConfig]) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    if let Err(err) = runtime.block_on(gbx_relay::RELAY_MIGRATIONS.sync(&ch.client())) {
-        warn!(%err, "migration sync failed");
-    }
+    runtime.block_on(async {
+        let mut tasks = tokio::task::JoinSet::new();
+        for ch in targets {
+            let target = ch.target();
+            let client = ch.client();
+            tasks.spawn(async move {
+                if let Err(err) = gbx_relay::RELAY_MIGRATIONS.sync(&client).await {
+                    warn!(%target, %err, "migration sync failed");
+                }
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            if let Err(err) = res {
+                warn!(%err, "migration sync task failed");
+            }
+        }
+    });
 }
 
 fn spawn_http_servers(

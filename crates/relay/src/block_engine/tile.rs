@@ -44,7 +44,7 @@ impl GrpcTile {
         added: rtrb::Consumer<Box<[Address]>>,
     ) -> Self {
         let engine_config = config.block_engine.as_ref().expect("BlockEngine config");
-        let clickhouse = config.clickhouse.as_ref().expect("validated ClickHouse config");
+        let clickhouse = config.clickhouse.first().expect("validated ClickHouse config");
         let mut net = Network::default();
         let engine = BlockEngine::new(
             &mut net,
