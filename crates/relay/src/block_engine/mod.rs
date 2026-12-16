@@ -52,6 +52,12 @@ const MAX_REQUEST_BYTES: usize = 1024;
 const PARTIAL_INPUT_TIMEOUT_SECS: u64 = 10;
 /// Concurrent connections accepted on each of the plaintext and TLS listeners.
 const MAX_CONNECTIONS: usize = 1024;
+/// Concurrent connections one peer address may hold on each listener, so a
+/// single address cannot fill `MAX_CONNECTIONS`.
+const MAX_CONNECTIONS_PER_IP: usize = 64;
+/// A connection with no call open this long gets GOAWAY and is closed once its
+/// accepted calls finish. An open subscription keeps its connection.
+const IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 
 mod auth;
 pub(crate) mod proto;
@@ -156,7 +162,9 @@ impl BlockEngine {
         })
         .expect("failed to add BlockEngine group");
         grpc.set_partial_input_timeout(Duration::from_secs(PARTIAL_INPUT_TIMEOUT_SECS));
+        grpc.set_idle_timeout(Duration::from_secs(IDLE_TIMEOUT_SECS));
         grpc.set_max_connections(net, MAX_CONNECTIONS);
+        grpc.set_max_connections_per_ip(net, MAX_CONNECTIONS_PER_IP);
         grpc.listen(net, config.listen_addr).expect("failed to bind BlockEngine listener");
         info!(addr = %config.listen_addr, "BlockEngine gRPC listening");
         if let Some((addr, tls)) = config.load_grpc_tls() {
