@@ -7,7 +7,7 @@ use flux::{
 };
 use flux_network::{Group, Network, NetworkEvent, Token};
 use gbx_types::{
-    MiniBlockUuid, NextLeaderRange,
+    MiniBlockUuid,
     builder::messages::RelayToBuilder,
     connector::{
         BOOTSTRAP_MAGIC, BootstrapFrame, ConnectorToRelay, HandshakeV2, RejectReason,
@@ -645,23 +645,19 @@ impl State {
                     receiver.on_progress(idx, now);
                 }
 
-                let first_report = self
-                    .sequencer
-                    .reported_slot(&identity)
-                    .is_none_or(|slot| slot < progress.slot_num);
                 let prev_slot = self.sequencer.current_slot();
                 let (message, event) = self.sequencer.on_progress(&identity, now, progress);
                 self.builders.queue(&RelayToBuilder::ProgressV2 { identity, message });
-                // The connector's own leader range: the relay's schedule drops
-                // an epoch once a peer reports a slot of the next one.
-                let leader = Option::<NextLeaderRange>::from(message.next_leadership)
-                    .is_some_and(|range| (range.start..=range.end).contains(&message.slot_num));
-                if self.sequencer.current_slot() != prev_slot || (leader && first_report) {
+                let view = *self.sequencer.slot_view();
+                if view.slot != prev_slot {
                     p.produce(SlotInfoTelemetry {
+                        started_at: ingested_at
+                            .saturating_sub(Nanos::from(now.saturating_sub(view.started_at))),
                         received_at: ingested_at,
-                        connector: identity,
-                        message,
-                        leader,
+                        slot: view.slot,
+                        leader: view.leader,
+                        gbx: self.sequencer.leader_here(view.slot).is_some(),
+                        expected_duration: message.slot_expected_length,
                     });
                 }
                 self.events.extend(event);

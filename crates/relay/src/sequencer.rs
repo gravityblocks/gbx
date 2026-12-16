@@ -25,7 +25,7 @@ use crate::{
     config::ConnectorConfig,
     offers::{ReceivedMiniBlock, StoredMiniBlock},
     rpc::{RpcUpdate, SlotBlockhash},
-    slot_tracker::{MAX_BLOCK_COST, SlotTracker},
+    slot_tracker::{MAX_BLOCK_COST, SlotTracker, SlotView},
     telemetry::OfferOutcome,
 };
 
@@ -254,6 +254,10 @@ impl Sequencer {
         self.slot_tracker.current_slot()
     }
 
+    pub(crate) const fn slot_view(&self) -> &SlotView {
+        self.slot_tracker.current()
+    }
+
     /// Where `identity` is in its leadership, if it is leading or about to.
     pub(crate) fn leader_state(&self, identity: &Address) -> Option<&'static str> {
         match &self.state {
@@ -272,11 +276,6 @@ impl Sequencer {
 
     pub(crate) fn is_connected(&self, identity: &Address) -> bool {
         self.leaders.get(identity).is_some_and(|leader| leader.connected)
-    }
-
-    /// The last slot `identity`'s connector reported.
-    pub(crate) fn reported_slot(&self, identity: &Address) -> Option<u64> {
-        self.leaders.get(identity)?.slot_end.map(|(slot, _)| slot)
     }
 
     /// `slot`'s leader, if its connector is active on this relay.

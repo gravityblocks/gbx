@@ -1,17 +1,14 @@
--- Slots as this relay saw them. Each slot the relay moved to has a row from
--- the connector whose progress moved it there: the slot's leader when the
--- leader is a connector here, else the first connector to report the slot.
--- A leader's first report of each slot it leads always has a row, with
--- leader = true, even when the relay had already moved past that slot.
--- start_at is by the reporting connector's clock, received_at by the relay's.
+-- One row per slot the relay's slot view moved to, in slot order. start_at is
+-- the relay's estimate of when the slot started, by its own clock. gbx: the
+-- slot's leader has a connector active on this relay.
 CREATE TABLE IF NOT EXISTS slot_info
 (
     start_at DateTime64(9, 'UTC'),
     received_at DateTime64(9, 'UTC'),
     instance_id LowCardinality(String),
     slot UInt64,
-    connector_identity LowCardinality(String),
-    leader Bool,
+    leader LowCardinality(String),
+    gbx Bool,
     slot_expected_duration_ms UInt32
 )
 ENGINE = MergeTree

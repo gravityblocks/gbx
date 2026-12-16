@@ -8,7 +8,6 @@ use gbx_types::{
     BundleId, MiniBlockUuid,
     builder::{
         messages::{BuilderId, MiniBlockReward, OfferError},
-        progress::SlotMessageV2,
         wire_view::GraphView,
     },
     consts::MAX_TXS_PER_MESSAGE,
@@ -205,16 +204,20 @@ pub(crate) struct ConnectorStatTelemetry {
     pub(crate) value: u64,
 }
 
-/// A slot's progress that this relay records: the report that moved the relay
-/// to the slot, and the slot leader's first report of it.
+/// A slot the sequencer's slot view moved to.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub(crate) struct SlotInfoTelemetry {
+    /// When the slot started, by the relay's clock.
+    pub(crate) started_at: Nanos,
+    /// When the progress that moved the view arrived.
     pub(crate) received_at: Nanos,
+    pub(crate) slot: u64,
     #[type_hash(literal = "Address")]
-    pub(crate) connector: Address,
-    pub(crate) message: SlotMessageV2,
-    pub(crate) leader: bool,
+    pub(crate) leader: Address,
+    /// The leader's connector is active on this relay.
+    pub(crate) gbx: bool,
+    pub(crate) expected_duration: Nanos,
 }
 
 /// An accepted connector session handshake, with the effective Jito tip

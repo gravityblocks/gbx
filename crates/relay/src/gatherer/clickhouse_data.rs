@@ -160,15 +160,14 @@ impl ClickhouseData {
     }
 
     pub(super) fn new_slot_info(&mut self, event: &SlotInfoTelemetry) {
-        let msg = event.message;
         self.pending.slot_info.push(SlotInfoRow {
-            start_at: msg.slot_start.0 as i64,
+            start_at: event.started_at.0 as i64,
             received_at: event.received_at.0 as i64,
             instance_id: self.instance_id.clone(),
-            slot: msg.slot_num,
-            connector_identity: event.connector.to_string(),
-            leader: event.leader,
-            slot_expected_duration_ms: msg.slot_expected_length.as_millis_u64() as u32,
+            slot: event.slot,
+            leader: event.leader.to_string(),
+            gbx: event.gbx,
+            slot_expected_duration_ms: event.expected_duration.as_millis_u64() as u32,
         });
     }
 
@@ -456,8 +455,8 @@ struct SlotInfoRow {
     received_at: i64,
     instance_id: String,
     slot: u64,
-    connector_identity: String,
-    leader: bool,
+    leader: String,
+    gbx: bool,
     slot_expected_duration_ms: u32,
 }
 
