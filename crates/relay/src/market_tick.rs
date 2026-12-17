@@ -191,10 +191,6 @@ impl MarketTick {
         }
     }
 
-    pub(crate) fn is_on(&self) -> bool {
-        self.ticker.is_some()
-    }
-
     /// What the leader charges a round's tick against its block, at most; 0
     /// while ticks are off.
     pub(crate) fn cost(&self) -> u64 {
@@ -336,7 +332,6 @@ mod tests {
     use super::*;
     use crate::{
         config::{ConnectorConfig, ValidatorTpuReceiver},
-        rpc::RpcUpdate,
         sequencer::{Event, Pacing, Sequencer},
         slot_tracker::EpochLeaders,
     };
@@ -529,7 +524,7 @@ mod tests {
         let (mut rpc, rpc_updates) = rtrb::RingBuffer::new(1);
         let other = Address::new_from_array([9; 32]);
         let leaders = ours.iter().map(|&ours| if ours { leader() } else { other }).collect();
-        rpc.push(RpcUpdate::Leaders(EpochLeaders { first_slot: 10, leaders })).unwrap();
+        rpc.push(EpochLeaders { first_slot: 10, leaders }).unwrap();
         let mut sequencer = Sequencer::new(
             &[ConnectorConfig {
                 identity: leader(),

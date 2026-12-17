@@ -7,6 +7,7 @@ repository.workspace = true
 version = "0.1.2"
 
 [dependencies]
+agave-transaction-view.workspace = true
 axum.workspace = true
 clickhouse.workspace = true
 const-hex.workspace = true
@@ -33,13 +34,16 @@ serde-big-array.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
 solana-address = { workspace = true, features = ["decode", "wincode"] }
+solana-clock.workspace = true
 solana-commitment-config.workspace = true
+solana-hash.workspace = true
 solana-instruction.workspace = true
 solana-keypair.workspace = true
 solana-message.workspace = true
 solana-rpc-client.workspace = true
 solana-signature = { workspace = true, features = ["verify"] }
 solana-signer.workspace = true
+solana-svm-transaction.workspace = true
 solana-transaction = { workspace = true, features = ["wincode"] }
 thiserror.workspace = true
 tikv-jemallocator.workspace = true

@@ -1,32 +1,25 @@
 use std::{fmt, time::Duration};
 
+use flux::utils::ArrayVec;
 use gbx_common::{
     rpc::{RpcEndpoint, rpc_client},
     runtime::{background_runtime, init_background_runtime},
 };
 use solana_address::Address;
 use solana_commitment_config::CommitmentConfig;
-use solana_rpc_client::nonblocking::rpc_client::RpcClient;
-use tokio::time::{Instant, sleep_until};
+use solana_hash::Hash;
+use solana_rpc_client::{
+    api::config::{RpcBlockConfig, TransactionDetails},
+    nonblocking::rpc_client::RpcClient,
+};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 use tracing::{info, warn};
 
 use crate::slot_tracker::EpochLeaders;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-/// A blockhash stays valid for 150 slots, 30 s at 200 ms, so with fetches
-/// every 5 s, held up by at most a few timed-out schedule requests, several
-/// failed fetches in a row still leave one to sign with.
-const BLOCKHASH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-/// Per request attempt, from connecting to the end of the body. Every call
-/// fits well inside it (the whole leader schedule, ~3 MB, takes ~0.25 s with
-/// parsing), and it bounds how long the schedule refresh holds up the blockhash
-/// refresh, which runs in the same loop.
+const BLOCKHASH_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-pub(crate) enum RpcUpdate {
-    Leaders(EpochLeaders),
-    Blockhash(SlotBlockhash),
-}
 
 /// The blockhash of a confirmed bank, and its slot.
 #[derive(Clone, Copy, Debug)]
@@ -35,12 +28,94 @@ pub(crate) struct SlotBlockhash {
     pub(crate) blockhash: [u8; 32],
 }
 
-/// Refreshes the leader schedule from RPC, and the blockhash if
-/// `fetch_blockhash`.
-pub(crate) fn spawn_updates(
-    endpoint: RpcEndpoint,
-    fetch_blockhash: bool,
-) -> rtrb::Consumer<RpcUpdate> {
+#[derive(Clone, Copy)]
+pub(crate) struct ConfirmedBlock {
+    pub(crate) hash: SlotBlockhash,
+    pub(crate) last_valid_height: u64,
+}
+
+pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<ConfirmedBlock> {
+    init_background_runtime();
+    let client = rpc_client(endpoint, CommitmentConfig::confirmed(), REQUEST_TIMEOUT);
+    let (mut tx, rx) = rtrb::RingBuffer::new(16);
+    background_runtime().spawn(async move {
+        let mut refresh = interval(BLOCKHASH_REFRESH_INTERVAL);
+        refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_height = 0;
+        while !tx.is_abandoned() {
+            refresh.tick().await;
+            let response = match client
+                .get_latest_blockhash_with_commitment_and_context(CommitmentConfig::confirmed())
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    warn!(err = %Causes(&err), "could not fetch RPC blockhash");
+                    continue;
+                }
+            };
+            let (hash, last_valid_height) = response.value;
+            if last_valid_height <= last_height {
+                continue;
+            }
+            let tip = ConfirmedBlock {
+                hash: SlotBlockhash { slot: response.context.slot, blockhash: hash.to_bytes() },
+                last_valid_height,
+            };
+            // Fetch headers for missed blocks. Bound catch-up after an
+            // outage. The filter detects any remaining gap by height.
+            let mut blocks = ArrayVec::<_, 8>::new();
+            blocks.push(tip);
+            let mut block = tip;
+            while last_height != 0 && block.last_valid_height > last_height + 1 && !blocks.is_full()
+            {
+                match parent_block(&client, block).await {
+                    Ok(parent) => {
+                        blocks.push(parent);
+                        block = parent;
+                    }
+                    Err(err) => {
+                        warn!(err = %Causes(&*err), "could not fetch confirmed parent block");
+                        break;
+                    }
+                }
+            }
+            for block in blocks.iter().rev() {
+                if tx.push(*block).is_err() {
+                    break;
+                }
+                last_height = block.last_valid_height;
+            }
+        }
+    });
+    rx
+}
+
+async fn parent_block(
+    client: &RpcClient,
+    block: ConfirmedBlock,
+) -> Result<ConfirmedBlock, Box<dyn std::error::Error + Send + Sync>> {
+    let header = client
+        .get_block_with_config(block.hash.slot, RpcBlockConfig {
+            transaction_details: Some(TransactionDetails::None),
+            rewards: Some(false),
+            commitment: Some(CommitmentConfig::confirmed()),
+            ..RpcBlockConfig::default()
+        })
+        .await?;
+    if header.blockhash.parse::<Hash>()?.to_bytes() != block.hash.blockhash {
+        return Err("confirmed blockhash mismatch".into());
+    }
+    Ok(ConfirmedBlock {
+        hash: SlotBlockhash {
+            slot: header.parent_slot,
+            blockhash: header.previous_blockhash.parse::<Hash>()?.to_bytes(),
+        },
+        last_valid_height: block.last_valid_height - 1,
+    })
+}
+
+pub(crate) fn spawn_leaders(endpoint: RpcEndpoint) -> rtrb::Consumer<EpochLeaders> {
     init_background_runtime();
     let runtime = background_runtime();
     let client = rpc_client(endpoint, CommitmentConfig::finalized(), REQUEST_TIMEOUT);
@@ -48,70 +123,42 @@ pub(crate) fn spawn_updates(
     runtime.spawn(async move {
         let mut epoch_schedule = None;
         let mut sent_epochs = [None; 2];
-        let mut next_blockhash_refresh = Instant::now();
-        let mut next_schedule_refresh = Instant::now();
-        loop {
-            if fetch_blockhash && next_blockhash_refresh <= Instant::now() {
-                match client
-                    .get_latest_blockhash_with_commitment_and_context(CommitmentConfig::confirmed())
-                    .await
-                {
-                    Ok(response) => tx
-                        .push(RpcUpdate::Blockhash(SlotBlockhash {
-                            slot: response.context.slot,
-                            blockhash: response.value.0.to_bytes(),
-                        }))
-                        .unwrap(),
-                    Err(err) => warn!(err = %Causes(&err), "could not fetch RPC blockhash"),
+        while !tx.is_abandoned() {
+            if epoch_schedule.is_none() {
+                match client.get_epoch_schedule().await {
+                    Ok(schedule) => epoch_schedule = Some(schedule),
+                    Err(err) => warn!(err = %Causes(&err), "could not fetch RPC epoch boundaries"),
                 }
-                next_blockhash_refresh = Instant::now() + BLOCKHASH_REFRESH_INTERVAL;
             }
-            if next_schedule_refresh <= Instant::now() {
-                if epoch_schedule.is_none() {
-                    match client.get_epoch_schedule().await {
-                        Ok(schedule) => epoch_schedule = Some(schedule),
-                        Err(err) => warn!(err = %Causes(&err), "could not fetch RPC epoch boundaries"),
-                    }
-                }
-                if let Some(epoch_schedule) = &epoch_schedule {
-                    match client.get_epoch_info().await {
-                        Ok(position) => {
-                            for epoch in [position.epoch, position.epoch + 1] {
-                                if sent_epochs.contains(&Some(epoch)) {
-                                    continue;
-                                }
-                                let first_slot = epoch_schedule.get_first_slot_in_epoch(epoch);
-                                let fetched = match fetch_epoch(
-                                    &client,
-                                    first_slot,
-                                    epoch_schedule.get_slots_in_epoch(epoch),
-                                ).await {
-                                    Ok(fetched) => fetched,
-                                    Err(err) => {
-                                        warn!(epoch, err = %Causes(&*err), "could not fetch RPC leader schedule; retrying");
-                                        break;
-                                    }
-                                };
-                                tx.push(RpcUpdate::Leaders(EpochLeaders { first_slot, leaders: fetched }))
-                                    .unwrap();
-                                sent_epochs = [sent_epochs[1], Some(epoch)];
-                                info!(epoch, first_slot, "loaded RPC leader schedule");
+            if let Some(epoch_schedule) = &epoch_schedule {
+                match client.get_epoch_info().await {
+                    Ok(position) => {
+                        for epoch in [position.epoch, position.epoch + 1] {
+                            if sent_epochs.contains(&Some(epoch)) {
+                                continue;
                             }
+                            let first_slot = epoch_schedule.get_first_slot_in_epoch(epoch);
+                            let fetched = match fetch_epoch(
+                                &client,
+                                first_slot,
+                                epoch_schedule.get_slots_in_epoch(epoch),
+                            ).await {
+                                Ok(fetched) => fetched,
+                                Err(err) => {
+                                    warn!(epoch, err = %Causes(&*err), "could not fetch RPC leader schedule; retrying");
+                                    break;
+                                }
+                            };
+                            tx.push(EpochLeaders { first_slot, leaders: fetched })
+                                .unwrap();
+                            sent_epochs = [sent_epochs[1], Some(epoch)];
+                            info!(epoch, first_slot, "loaded RPC leader schedule");
                         }
-                        Err(err) => warn!(err = %Causes(&err), "could not fetch RPC epoch position"),
                     }
+                    Err(err) => warn!(err = %Causes(&err), "could not fetch RPC epoch position"),
                 }
-                next_schedule_refresh = Instant::now() + REFRESH_INTERVAL;
             }
-            if tx.is_abandoned() {
-                return;
-            }
-            let next = if fetch_blockhash {
-                next_schedule_refresh.min(next_blockhash_refresh)
-            } else {
-                next_schedule_refresh
-            };
-            sleep_until(next).await;
+            sleep(REFRESH_INTERVAL).await;
         }
     });
     rx
