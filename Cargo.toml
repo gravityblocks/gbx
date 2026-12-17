@@ -27,10 +27,10 @@ const-hex = "1.19.1"
 crossbeam-utils = "0.8.21"
 dotenvy = "0.15.7"
 eyre = "0.6.12"
-flux = { git = "https://github.com/gattaca-com/flux.git", rev = "0e49b9e6cb3473b0bf28943246067cc0a38fbd9d", features = ["wincode"], version = "0.14.1" }
-flux-clickhouse = { git = "https://github.com/gattaca-com/flux.git", rev = "0e49b9e6cb3473b0bf28943246067cc0a38fbd9d", features = ["migrations"], version = "0.14.1" }
-flux-dns = { git = "https://github.com/gattaca-com/flux.git", rev = "0e49b9e6cb3473b0bf28943246067cc0a38fbd9d", version = "0.14.1" }
-flux-network = { git = "https://github.com/gattaca-com/flux.git", rev = "0e49b9e6cb3473b0bf28943246067cc0a38fbd9d", features = ["wincode"], version = "0.14.1" }
+flux = { git = "https://github.com/gattaca-com/flux.git", features = ["wincode"], version = "0.14.1" }
+flux-clickhouse = { git = "https://github.com/gattaca-com/flux.git", features = ["migrations"], version = "0.14.1" }
+flux-dns = { git = "https://github.com/gattaca-com/flux.git", version = "0.14.1" }
+flux-network = { git = "https://github.com/gattaca-com/flux.git", features = ["wincode"], version = "0.14.1" }
 futures-util = "0.3.32"
 http = "1.4.2"
 include_dir = "0.7.4"
