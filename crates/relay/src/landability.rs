@@ -1,25 +1,21 @@
-//! The slot feed supplies transaction data. Only a matching confirmed RPC
-//! blockhash makes it eligible for filtering.
+//! Use complete slots whose blockhash matches confirmed RPC.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, hash_map::Entry},
     hash::Hash,
 };
 
 use agave_transaction_view::transaction_view::SanitizedTransactionView;
 use flux::timing::Nanos;
-use gbx_types::wire::WireSharableTx;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use solana_clock::{MAX_PROCESSING_AGE, MAX_RECENT_BLOCKHASHES};
 use solana_svm_transaction::svm_message::SVMStaticMessage;
 use wincode::{SchemaRead, adapter::DefaultOnEmptyRead};
 
-use crate::rpc::{ConfirmedBlock, SlotBlockhash};
+use crate::rpc::SlotBlockhash;
 
-const PENDING_SLOTS: u64 = 64;
 type Signature = [u8; 64];
-type Blockhash = [u8; 32];
-// The feed encodes a nonce as its account followed by its stored hash.
+// Nonce account followed by the stored hash.
 type Nonce = [[u8; 32]; 2];
 
 #[derive(SchemaRead)]
@@ -36,7 +32,7 @@ struct Batch<'a> {
     header: BatchHeader,
     _first_shred_at: Nanos,
     signatures: &'a [Signature],
-    blockhash: Option<Blockhash>,
+    blockhash: Option<[u8; 32]>,
     #[wincode(with = "DefaultOnEmptyRead<&'a [Nonce]>")]
     nonces: &'a [Nonce],
 }
@@ -47,60 +43,47 @@ struct Pending {
     next_index: u32,
     signatures: Vec<Signature>,
     nonces: Vec<Nonce>,
-    blockhash: Option<Blockhash>,
+    blockhash: Option<[u8; 32]>,
 }
 
-// Limit both memory and rehashing on the network thread. Eviction can only
-// let more orders through.
-struct Cache<T> {
-    keys: FxHashSet<T>,
-    fifo: VecDeque<T>,
+struct History<K, const N: usize, V = ()> {
+    entries: FxHashMap<K, V>,
+    fifo: VecDeque<(K, V)>,
 }
 
-impl<T: Copy + Eq + Hash> Cache<T> {
-    fn new(capacity: usize) -> Self {
+impl<K, const N: usize, V> Default for History<K, N, V> {
+    fn default() -> Self {
         Self {
-            keys: FxHashSet::with_capacity_and_hasher(capacity * 2, FxBuildHasher),
-            fifo: VecDeque::with_capacity(capacity),
-        }
-    }
-
-    fn insert(&mut self, key: T) {
-        if self.keys.insert(key) {
-            if self.fifo.len() == self.fifo.capacity() {
-                self.keys.remove(&self.fifo.pop_front().unwrap());
-            }
-            self.fifo.push_back(key);
+            entries: FxHashMap::with_capacity_and_hasher(2 * N, FxBuildHasher),
+            fifo: VecDeque::with_capacity(N),
         }
     }
 }
 
+impl<K: Copy + Hash + Eq, const N: usize, V: Copy> History<K, N, V> {
+    fn insert(&mut self, key: K, value: V) {
+        if let Entry::Vacant(entry) = self.entries.entry(key) {
+            entry.insert(value);
+            if self.fifo.len() == N {
+                let (oldest, _) = self.fifo.pop_front().unwrap();
+                self.entries.remove(&oldest);
+            }
+            self.fifo.push_back((key, value));
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Landability {
     pending: BTreeMap<u64, Pending>,
-    newest_slot: u64,
-    confirmed: VecDeque<ConfirmedBlock>,
-    hashes: FxHashMap<Blockhash, u64>,
-    signatures: Cache<Signature>,
-    spent: Cache<Nonce>,
+    confirmed: History<[u8; 32], MAX_RECENT_BLOCKHASHES, SlotBlockhash>,
+    signatures: History<Signature, { 1 << 18 }>,
+    spent: History<Nonce, { 1 << 16 }>,
 }
 
 impl Landability {
-    pub(crate) fn new() -> Self {
-        Self {
-            pending: BTreeMap::new(),
-            newest_slot: 0,
-            confirmed: VecDeque::with_capacity(MAX_RECENT_BLOCKHASHES + 1),
-            hashes: FxHashMap::with_capacity_and_hasher(
-                2 * (MAX_RECENT_BLOCKHASHES + 1),
-                FxBuildHasher,
-            ),
-            signatures: Cache::new(1 << 18),
-            spent: Cache::new(1 << 16),
-        }
-    }
-
     pub(crate) fn latest(&self) -> Option<SlotBlockhash> {
-        self.confirmed.back().map(|block| block.hash)
+        self.confirmed.fifo.back().map(|&(_, block)| block)
     }
 
     pub(crate) fn disconnect(&mut self) {
@@ -114,16 +97,6 @@ impl Landability {
         };
         let header = batch.header;
         let slot = header.slot;
-        self.newest_slot = self.newest_slot.max(slot);
-        let floor = self.newest_slot.saturating_sub(PENDING_SLOTS);
-        while self.pending.first_key_value().is_some_and(|(&s, _)| s < floor) {
-            self.pending.pop_first();
-        }
-        if slot < floor {
-            return Some(header);
-        }
-        // The feed emits contiguous batches in index order within each slot.
-        // A gap or a change of parent invalidates the partial block.
         let pending = self
             .pending
             .entry(slot)
@@ -140,67 +113,60 @@ impl Landability {
         pending.next_index = header.end_index.saturating_add(1);
         pending.signatures.extend_from_slice(batch.signatures);
         pending.nonces.extend_from_slice(batch.nonces);
-        if let Some(hash) = batch.blockhash {
-            pending.blockhash = Some(hash);
-            if self.latest().is_some_and(|tip| tip.slot >= slot) {
-                self.promote(slot);
-            }
+        pending.blockhash = batch.blockhash;
+        if self.pending.len() > 64 {
+            self.pending.pop_first();
+        }
+        if header.last_in_slot && self.latest().is_some_and(|b| b.slot >= slot) {
+            self.promote(slot);
         }
         Some(header)
     }
 
-    pub(crate) fn confirm(&mut self, block: ConfirmedBlock) {
-        self.hashes.insert(block.hash.blockhash, block.last_valid_height);
-        self.confirmed.push_back(block);
-        if self.confirmed.len() > MAX_RECENT_BLOCKHASHES {
-            let oldest = self.confirmed.pop_front().unwrap();
-            self.hashes.remove(&oldest.hash.blockhash);
-        }
-        self.promote(block.hash.slot);
+    pub(crate) fn confirm(&mut self, block: SlotBlockhash) {
+        self.confirmed.insert(block.blockhash, block);
+        self.promote(block.slot);
     }
 
     fn promote(&mut self, slot: u64) {
         let Some(hash) = self.pending.get(&slot).and_then(|p| p.blockhash) else { return };
-        let Some(index) = self.confirmed.iter().rposition(|b| b.hash.slot == slot) else { return };
-        let block = self.confirmed[index];
-        if block.hash.blockhash != hash {
+        let blocks = &self.confirmed.fifo;
+        let Some(i) = blocks.iter().rposition(|&(h, b)| b.slot == slot && h == hash) else {
             return;
-        }
+        };
         let pending = self.pending.remove(&slot).unwrap();
         for sig in pending.signatures {
-            self.signatures.insert(sig);
+            self.signatures.insert(sig, ());
         }
-        // An advance instruction can use a recent blockhash and fail without
-        // spending a nonce. Rule that out with a full window of prior hashes.
+        // An advance can fail under a normal recent hash. Only infer a spent
+        // nonce when we know every hash that was valid before this block.
         let age = MAX_PROCESSING_AGE + 1;
-        if index >= age &&
-            block.last_valid_height - self.confirmed[index - age].last_valid_height == age as u64
+        if i < age ||
+            blocks[i].1.last_valid_height - blocks[i - age].1.last_valid_height != age as u64
         {
-            for nonce in pending.nonces {
-                if !self.hashes.contains_key(&nonce[1]) {
-                    self.spent.insert(nonce);
-                }
+            return;
+        }
+        for nonce in pending.nonces {
+            if !self.confirmed.entries.contains_key(&nonce[1]) {
+                self.spent.insert(nonce, ());
             }
         }
     }
 
-    pub(crate) fn is_dead(&self, tx: WireSharableTx<'_>) -> bool {
-        let Some(tip) = self.confirmed.back() else { return false };
-        let Ok(view) = SanitizedTransactionView::try_new_sanitized(tx.tx_bytes) else {
-            return false;
-        };
-        if self.signatures.keys.contains(view.signatures()[0].as_array()) {
+    pub(crate) fn is_dead(&self, bytes: &[u8]) -> bool {
+        let Some(tip) = self.latest() else { return false };
+        let Ok(tx) = SanitizedTransactionView::try_new_sanitized(bytes) else { return false };
+        if self.signatures.entries.contains_key(tx.signatures()[0].as_array()) {
             return true;
         }
-        let hash = view.recent_blockhash().to_bytes();
-        if let Some(account) = view.get_durable_nonce(false) {
-            self.spent.keys.contains(&[account.to_bytes(), hash])
-        } else {
-            // Skipped slots do not advance last-valid heights.
-            self.hashes
-                .get(&hash)
-                .is_some_and(|height| tip.last_valid_height - height > MAX_PROCESSING_AGE as u64)
+        let hash = tx.recent_blockhash().to_bytes();
+        if let Some(account) = tx.get_durable_nonce(false) {
+            return self.spent.entries.contains_key(&[account.to_bytes(), hash]);
         }
+        // Skipped slots do not advance last-valid heights.
+        self.confirmed.entries.get(&hash).is_some_and(|block| {
+            tip.last_valid_height - block.last_valid_height > MAX_PROCESSING_AGE as u64
+        })
     }
 }
 
@@ -214,141 +180,106 @@ mod tests {
 
     use super::*;
 
-    fn signed_tx(blockhash: [u8; 32], nonce: Option<Address>) -> (Vec<u8>, [u8; 64]) {
+    fn tx(hash: [u8; 32], nonce: Option<Address>) -> Vec<u8> {
         let payer = Keypair::new();
         let key = payer.pubkey();
         let mut msg = match nonce {
             Some(account) => Message::new_with_nonce(vec![], Some(&key), &account, &key),
             None => Message::new(&[], Some(&key)),
         };
-        msg.recent_blockhash = blockhash.into();
+        msg.recent_blockhash = hash.into();
         let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&payer]).unwrap();
-        let sig = *tx.signatures[0].as_array();
-        (wincode::serialize(&tx).unwrap(), sig)
+        wincode::serialize(&tx).unwrap()
     }
 
-    fn slot_hash(slot: u64) -> [u8; 32] {
-        let mut h = [0u8; 32];
-        h[..8].copy_from_slice(&slot.to_le_bytes());
-        h[31] = 0xaa;
-        h
-    }
-
-    fn block(slot: u64) -> ConfirmedBlock {
-        ConfirmedBlock {
-            hash: SlotBlockhash { slot, blockhash: slot_hash(slot) },
+    fn block(slot: u64) -> SlotBlockhash {
+        SlotBlockhash {
+            slot,
+            blockhash: [slot as u8; 32],
             last_valid_height: slot + MAX_PROCESSING_AGE as u64,
         }
     }
 
     fn frame(slot: u64, signatures: &[Signature], nonces: &[Nonce]) -> Vec<u8> {
-        wincode::serialize(&(
-            slot,
-            slot - 1,
-            0_u32,
-            31_u32,
-            true,
-            Nanos::ZERO,
-            signatures,
-            Some(slot_hash(slot)),
-            nonces,
-            Nanos::ZERO,
-        ))
-        .unwrap()
+        let header = (slot, slot - 1, 0_u32, 31_u32, true);
+        let hash = Some(block(slot).blockhash);
+        wincode::serialize(&(header, Nanos::ZERO, signatures, hash, nonces, Nanos::ZERO)).unwrap()
     }
 
     #[test]
-    fn requires_the_matching_confirmed_block_in_either_arrival_order() {
-        let mut filter = Landability::new();
-        let (tx_bytes, sig) = signed_tx(slot_hash(9), None);
-        let tx = WireSharableTx { tx_bytes: &tx_bytes };
-        let header = wincode::serialize(&(10_u64, 9_u64, 0_u32, 31_u32, true)).unwrap();
-        assert!(filter.on_frame(&header).unwrap().last_in_slot);
-        filter.on_frame(&frame(10, &[sig], &[]));
-        assert!(!filter.is_dead(tx));
-        let mut fork = block(10);
-        fork.hash.blockhash = [42; 32];
-        filter.confirm(fork);
-        filter.confirm(block(11));
-        assert!(!filter.is_dead(tx));
+    fn requires_matching_confirmation_in_either_arrival_order() {
+        let mut filter = Landability::default();
+        let bytes = tx([1; 32], None);
+        let sig = *SanitizedTransactionView::try_new_sanitized(&bytes).unwrap().signatures()[0]
+            .as_array();
+        let header = (2_u64, 1_u64, 0_u32, 31_u32, true);
+        assert!(filter.on_frame(&wincode::serialize(&header).unwrap()).unwrap().last_in_slot);
+        filter.on_frame(&frame(2, &[sig], &[]));
+        assert!(!filter.is_dead(&bytes));
+        filter.confirm(SlotBlockhash { blockhash: [42; 32], ..block(2) });
+        filter.confirm(block(3));
         let mut other = sig;
         other[63] ^= 1;
-        filter.on_frame(&frame(11, &[other], &[]));
-        assert!(!filter.is_dead(tx));
-        filter.confirm(block(12));
-        filter.on_frame(&frame(12, &[sig], &[]));
-        assert!(filter.is_dead(tx));
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &tx_bytes[..65] }));
+        filter.on_frame(&frame(3, &[other], &[]));
+        assert!(!filter.is_dead(&bytes));
+        filter.confirm(block(4));
+        filter.on_frame(&frame(4, &[sig], &[]));
+        assert!(filter.is_dead(&bytes));
+        assert!(!filter.is_dead(&bytes[..65]));
     }
 
     #[test]
     fn requires_contiguous_batches_from_one_connection() {
-        let (tx_bytes, sig) = signed_tx(slot_hash(1), None);
-        let tx = WireSharableTx { tx_bytes: &tx_bytes };
-        let mut filter = Landability::new();
+        let mut filter = Landability::default();
+        let bytes = tx([1; 32], None);
+        let sigs = SanitizedTransactionView::try_new_sanitized(&bytes).unwrap();
         for slot in 2_u64..=4 {
-            let first =
-                (slot, slot - 1, 0_u32, 31_u32, false, Nanos::ZERO, &[sig][..], None::<Blockhash>);
-            filter.on_frame(&wincode::serialize(&first).unwrap());
+            let first = (slot, slot - 1, 0_u32, 31_u32, false);
+            let data = (first, Nanos::ZERO, sigs.signatures(), None::<[u8; 32]>);
+            filter.on_frame(&wincode::serialize(&data).unwrap());
             if slot == 2 {
                 filter.disconnect();
             }
             let start = if slot == 3 { 33_u32 } else { 32_u32 };
-            let last = (
-                slot,
-                slot - 1,
-                start,
-                63_u32,
-                true,
-                Nanos::ZERO,
-                &[] as &[Signature],
-                Some(slot_hash(slot)),
-            );
-            filter.on_frame(&wincode::serialize(&last).unwrap());
+            let last = (slot, slot - 1, start, 63_u32, true);
+            let data = (last, Nanos::ZERO, 0_u64, Some(block(slot).blockhash));
+            filter.on_frame(&wincode::serialize(&data).unwrap());
             filter.confirm(block(slot));
-            assert_eq!(filter.is_dead(tx), slot == 4);
+            assert_eq!(filter.is_dead(&bytes), slot == 4);
         }
     }
 
     #[test]
-    fn matches_the_exact_spent_nonce_and_excludes_recent_hashes() {
-        let mut filter = Landability::new();
-        let account = Address::new_unique();
-        let other = Address::new_unique();
-        let stored = [42; 32];
-        let dead = signed_tx(stored, Some(account)).0;
-        let live = signed_tx(stored, Some(other)).0;
-        let recent = signed_tx(slot_hash(2), Some(account)).0;
+    fn spent_nonces_require_an_exact_pair_and_complete_history() {
+        let mut filter = Landability::default();
+        let a = Address::new_unique();
+        let b = Address::new_unique();
+        let stored = [255; 32];
+        let advances = [[a.to_bytes(), stored], [a.to_bytes(), [2; 32]]];
         for slot in 1..=151 {
             filter.confirm(block(slot));
         }
-        let advances = [[account.to_bytes(), stored], [account.to_bytes(), slot_hash(2)]];
         filter.on_frame(&frame(152, &[], &advances));
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &dead }));
+        assert!(!filter.is_dead(&tx(stored, Some(a))));
         filter.confirm(block(152));
-        assert!(filter.is_dead(WireSharableTx { tx_bytes: &dead }));
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &live }));
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &recent }));
-        filter.on_frame(&frame(154, &[], &[[other.to_bytes(), stored]]));
+        assert!(filter.is_dead(&tx(stored, Some(a))));
+        assert!(!filter.is_dead(&tx(stored, Some(b))));
+        assert!(!filter.is_dead(&tx([2; 32], Some(a))));
+        filter.on_frame(&frame(154, &[], &[[b.to_bytes(), stored]]));
         filter.confirm(block(154));
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &live }));
+        assert!(!filter.is_dead(&tx(stored, Some(b))));
     }
 
     #[test]
     fn only_expires_known_non_nonce_hashes_by_block_height() {
-        let mut filter = Landability::new();
-        let bytes = signed_tx(slot_hash(1), None).0;
-        let tx = WireSharableTx { tx_bytes: &bytes };
+        let mut filter = Landability::default();
+        let bytes = tx([1; 32], None);
         filter.confirm(block(1));
-        let mut tip = block(151);
-        tip.hash.slot = 200;
-        filter.confirm(tip);
-        assert!(!filter.is_dead(tx));
-        filter.confirm(ConfirmedBlock { hash: block(201).hash, ..block(152) });
-        assert!(filter.is_dead(tx));
-        let nonce = signed_tx(slot_hash(1), Some(Address::new_unique())).0;
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &nonce }));
-        let unknown = signed_tx(slot_hash(2), None).0;
-        assert!(!filter.is_dead(WireSharableTx { tx_bytes: &unknown }));
+        filter.confirm(SlotBlockhash { slot: 200, ..block(151) });
+        assert!(!filter.is_dead(&bytes));
+        filter.confirm(SlotBlockhash { slot: 201, ..block(152) });
+        assert!(filter.is_dead(&bytes));
+        assert!(!filter.is_dead(&tx([1; 32], Some(Address::new_unique()))));
+        assert!(!filter.is_dead(&tx([2; 32], None)));
     }
 }

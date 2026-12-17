@@ -32,13 +32,11 @@ impl State {
         sent_at: Nanos,
         p: &RelaySpineProducers,
     ) {
-        let dead = match order {
-            Order::Tx { tx, .. } => self.landability.is_dead(*tx),
-            Order::Bundle { bundle, .. } => {
-                bundle.txs.iter().any(|&tx| self.landability.is_dead(tx))
-            }
+        let txs = match order {
+            Order::Tx { tx, .. } => std::slice::from_ref(tx),
+            Order::Bundle { bundle, .. } => bundle.txs.as_slice(),
         };
-        if dead {
+        if txs.iter().any(|tx| self.landability.is_dead(tx.tx_bytes)) {
             self.stats.orders_dropped_dead += 1;
             return;
         }

@@ -26,17 +26,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct SlotBlockhash {
     pub(crate) slot: u64,
     pub(crate) blockhash: [u8; 32],
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ConfirmedBlock {
-    pub(crate) hash: SlotBlockhash,
     pub(crate) last_valid_height: u64,
 }
 
-pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<ConfirmedBlock> {
+pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<SlotBlockhash> {
     init_background_runtime();
-    let client = rpc_client(endpoint, CommitmentConfig::confirmed(), REQUEST_TIMEOUT);
+    let confirmed = CommitmentConfig::confirmed();
+    let client = rpc_client(endpoint, confirmed, REQUEST_TIMEOUT);
     let (mut tx, rx) = rtrb::RingBuffer::new(16);
     background_runtime().spawn(async move {
         let mut refresh = interval(BLOCKHASH_REFRESH_INTERVAL);
@@ -44,35 +40,33 @@ pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<Confirm
         let mut last_height = 0;
         while !tx.is_abandoned() {
             refresh.tick().await;
-            let response = match client
-                .get_latest_blockhash_with_commitment_and_context(CommitmentConfig::confirmed())
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    warn!(err = %Causes(&err), "could not fetch RPC blockhash");
-                    continue;
-                }
-            };
+            let response =
+                match client.get_latest_blockhash_with_commitment_and_context(confirmed).await {
+                    Ok(response) => response,
+                    Err(err) => {
+                        warn!(err = %Causes(&err), "could not fetch RPC blockhash");
+                        continue;
+                    }
+                };
             let (hash, last_valid_height) = response.value;
             if last_valid_height <= last_height {
                 continue;
             }
-            let tip = ConfirmedBlock {
-                hash: SlotBlockhash { slot: response.context.slot, blockhash: hash.to_bytes() },
+            let mut block = SlotBlockhash {
+                slot: response.context.slot,
+                blockhash: hash.to_bytes(),
                 last_valid_height,
             };
-            // Fetch headers for missed blocks. Bound catch-up after an
-            // outage. The filter detects any remaining gap by height.
+            // Bound catch-up after an outage. Height gaps disable nonce
+            // inference.
             let mut blocks = ArrayVec::<_, 8>::new();
-            blocks.push(tip);
-            let mut block = tip;
+            blocks.push(block);
             while last_height != 0 && block.last_valid_height > last_height + 1 && !blocks.is_full()
             {
                 match parent_block(&client, block).await {
                     Ok(parent) => {
-                        blocks.push(parent);
                         block = parent;
+                        blocks.push(block);
                     }
                     Err(err) => {
                         warn!(err = %Causes(&*err), "could not fetch confirmed parent block");
@@ -80,8 +74,8 @@ pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<Confirm
                     }
                 }
             }
-            for block in blocks.iter().rev() {
-                if tx.push(*block).is_err() {
+            while let Some(block) = blocks.pop() {
+                if tx.push(block).is_err() {
                     break;
                 }
                 last_height = block.last_valid_height;
@@ -91,26 +85,21 @@ pub(crate) fn spawn_blockhashes(endpoint: RpcEndpoint) -> rtrb::Consumer<Confirm
     rx
 }
 
-async fn parent_block(
-    client: &RpcClient,
-    block: ConfirmedBlock,
-) -> Result<ConfirmedBlock, Box<dyn std::error::Error + Send + Sync>> {
-    let header = client
-        .get_block_with_config(block.hash.slot, RpcBlockConfig {
-            transaction_details: Some(TransactionDetails::None),
-            rewards: Some(false),
-            commitment: Some(CommitmentConfig::confirmed()),
-            ..RpcBlockConfig::default()
-        })
-        .await?;
-    if header.blockhash.parse::<Hash>()?.to_bytes() != block.hash.blockhash {
-        return Err("confirmed blockhash mismatch".into());
-    }
-    Ok(ConfirmedBlock {
-        hash: SlotBlockhash {
-            slot: header.parent_slot,
-            blockhash: header.previous_blockhash.parse::<Hash>()?.to_bytes(),
-        },
+async fn parent_block(client: &RpcClient, block: SlotBlockhash) -> eyre::Result<SlotBlockhash> {
+    let config = RpcBlockConfig {
+        transaction_details: Some(TransactionDetails::None),
+        rewards: Some(false),
+        commitment: Some(CommitmentConfig::confirmed()),
+        ..RpcBlockConfig::default()
+    };
+    let header = client.get_block_with_config(block.slot, config).await?;
+    eyre::ensure!(
+        header.blockhash.parse::<Hash>()?.to_bytes() == block.blockhash,
+        "confirmed blockhash mismatch"
+    );
+    Ok(SlotBlockhash {
+        slot: header.parent_slot,
+        blockhash: header.previous_blockhash.parse::<Hash>()?.to_bytes(),
         last_valid_height: block.last_valid_height - 1,
     })
 }
