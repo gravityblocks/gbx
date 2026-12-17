@@ -41,6 +41,18 @@ pub(crate) static CONNECTOR_RTT_US: LazyLock<HistogramVec> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// `1` when a connector's TCP login socket is using BBR congestion control, `0`
+/// otherwise, by `identity`.
+pub(crate) static CONNECTOR_TCP_BBR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    prometheus::register_int_gauge_vec_with_registry!(
+        "connector_tcp_bbr",
+        "Whether a connector TCP socket is using BBR congestion control (1 = BBR, 0 = other)",
+        &["identity"],
+        REGISTRY
+    )
+    .unwrap()
+});
+
 /// The network tile's counters over its last status interval, by `stat`.
 pub(crate) static NETWORK_STATUS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     prometheus::register_int_gauge_vec_with_registry!(

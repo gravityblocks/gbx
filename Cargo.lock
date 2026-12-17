@@ -524,12 +524,12 @@ checksum = "7575182f7272186991736b70173b0ea045398f984bf5ebbb3804736ce1330c9d"
 [[package]]
 name = "byte-stable"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 
 [[package]]
 name = "byte-stable-derive"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -1141,7 +1141,7 @@ dependencies = [
 [[package]]
 name = "flux"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "bitcode",
  "byte-stable",
@@ -1165,7 +1165,7 @@ dependencies = [
 [[package]]
 name = "flux-clickhouse"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "cityhash-rs",
  "clickhouse",
@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "flux-communication"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "directories",
  "flux-timing",
@@ -1201,7 +1201,7 @@ dependencies = [
 [[package]]
 name = "flux-dns"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "flux-timing",
  "flux-utils",
@@ -1211,7 +1211,7 @@ dependencies = [
 [[package]]
 name = "flux-network"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "base64 0.22.1",
  "byte-stable",
@@ -1237,7 +1237,7 @@ dependencies = [
 [[package]]
 name = "flux-timing"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "bitcode",
  "byte-stable",
@@ -1258,7 +1258,7 @@ dependencies = [
 [[package]]
 name = "flux-utils"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "byte-stable",
  "core_affinity",
@@ -5133,7 +5133,7 @@ dependencies = [
 [[package]]
 name = "spine-derive"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5916,12 +5916,12 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 [[package]]
 name = "type-hash"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 
 [[package]]
 name = "type-hash-derive"
 version = "0.14.1"
-source = "git+https://github.com/gattaca-com/flux.git#c70773c3e05f7ce2f58f3ac2eb13005b3c0e7af4"
+source = "git+https://github.com/gattaca-com/flux.git#af696bdccc0f976b12065dbea67310cfd57e3085"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",

@@ -278,6 +278,10 @@ impl Sequencer {
         self.leaders.get(identity).is_some_and(|leader| leader.connected)
     }
 
+    pub(crate) fn srtt(&self, identity: &Address) -> Option<Duration> {
+        self.leaders.get(identity).and_then(|leader| leader.srtt)
+    }
+
     /// `slot`'s leader, if its connector is active on this relay.
     pub(crate) fn leader_here(&self, slot: u64) -> Option<Address> {
         self.our_leader(slot).filter(|leader| self.is_connected(leader))
