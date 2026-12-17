@@ -40,11 +40,11 @@ const CONNECTOR_AUTH_TIMEOUT: Nanos = Nanos::from_secs(10);
 const LEADER_PING_INTERVAL: Nanos = Nanos::from_millis(5);
 
 /// Smoothed RTT at or above which a connector TCP socket switches to BBR.
-const BBR_ENTER_RTT: Nanos = Nanos::from_millis(3);
+const BBR_ENTER_RTT: Nanos = Nanos::from_millis(4);
 /// Smoothed RTT below which a BBR socket returns to CUBIC after
 /// [`BBR_EXIT_HOLD`].
 const BBR_EXIT_RTT: Nanos = Nanos::from_micros(1_500);
-const BBR_ENTER_HOLD: Nanos = Nanos::from_secs(5);
+const BBR_ENTER_HOLD: Nanos = Nanos::from_secs(15);
 const BBR_EXIT_HOLD: Nanos = Nanos::from_secs(300);
 const CC_RETRY_BACKOFF: Nanos = Nanos::from_secs(60);
 
