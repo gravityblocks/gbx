@@ -47,8 +47,8 @@ pub struct Config {
     #[serde(default)]
     pub(crate) preconf_addrs: Vec<PreconfDestination>,
     pub logging: LoggingConfig,
-    #[serde(default)]
-    pub clickhouse: Option<ClickhouseConfig>,
+    #[serde(default, deserialize_with = "deserialize_clickhouse")]
+    pub clickhouse: Vec<ClickhouseConfig>,
     /// Resolved against the config file's directory on load.
     pub(crate) validators_path: PathBuf,
     #[serde(skip_deserializing)]
@@ -131,6 +131,16 @@ impl ClickhouseConfig {
             client = client.with_password(password);
         }
         client
+    }
+
+    /// Host, native port, and database, without credentials or query
+    /// parameters, for logs and metrics.
+    pub fn target(&self) -> String {
+        let host = reqwest::Url::parse(&self.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| self.url.clone());
+        format!("{host}:{}/{}", self.native_port, self.database)
     }
 }
 
@@ -273,6 +283,13 @@ impl Config {
             !self.admin_listen_ip.is_unspecified(),
             "admin_listen_ip must not be an unspecified address"
         );
+        for (index, ch) in self.clickhouse.iter().enumerate() {
+            let target = ch.target();
+            eyre::ensure!(
+                !self.clickhouse[..index].iter().any(|prev| prev.target() == target),
+                "duplicate ClickHouse target: {target}"
+            );
+        }
         eyre::ensure!(
             self.preconf_addrs.is_empty() || self.block_engine.is_some(),
             "preconf_addrs requires [block_engine]: its tile sends the preconfirmations"
@@ -377,4 +394,37 @@ mod builder_id_str {
         let s = String::deserialize(de)?;
         BuilderId::try_from(s.as_str()).map_err(Error::custom)
     }
+}
+
+/// Accepts either `[clickhouse]` or `[[clickhouse]]` without buffering, keeping
+/// strict unknown-field and path diagnostics intact.
+fn deserialize_clickhouse<'de, D>(deserializer: D) -> Result<Vec<ClickhouseConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{
+        MapAccess, SeqAccess, Visitor,
+        value::{MapAccessDeserializer, SeqAccessDeserializer},
+    };
+
+    struct ClickhouseVisitor;
+
+    impl<'de> Visitor<'de> for ClickhouseVisitor {
+        type Value = Vec<ClickhouseConfig>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a ClickHouse config table or list of tables")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ClickhouseConfig::deserialize(MapAccessDeserializer::new(map))
+                .map(|single| vec![single])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+
+    deserializer.deserialize_any(ClickhouseVisitor)
 }

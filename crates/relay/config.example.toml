@@ -105,7 +105,8 @@ enabled = false
 level = "info"
 max_days = 30
 
-# Optional telemetry storage, independent of searcher permissions.
+# Use [clickhouse] for one target, or repeat [[clickhouse]] to dual-write
+# telemetry to multiple databases. Searcher permissions come from Postgres.
 [clickhouse]
 # The migrations create their tables in this database; create it before the first start.
 database = "relay"

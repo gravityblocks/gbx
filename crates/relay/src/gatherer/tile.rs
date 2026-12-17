@@ -16,7 +16,7 @@ use crate::{
     telemetry::{
         BlockEngineErrorTelemetry, ConnectorHandshakeTelemetry, ConnectorStatTelemetry,
         ExecutionResultTelemetry, MiniBlockOrderTelemetry, MiniBlockTelemetry, RoundTelemetry,
-        StreamedTxTelemetry,
+        SlotInfoTelemetry, StreamedTxTelemetry,
     },
 };
 
@@ -25,7 +25,7 @@ use crate::{
 pub struct GathererTile {
     net: Network,
     permissions: Option<PermissionReader>,
-    clickhouse: Option<Clickhouse>,
+    clickhouses: Vec<Clickhouse>,
     registry: RegistryFeed,
 }
 
@@ -39,17 +39,35 @@ struct Clickhouse {
 impl GathererTile {
     pub fn new(
         config: &Config,
-        orders: OrderReader,
+        orders: &OrderReader,
         permissions_tx: rtrb::Producer<PermissionSnapshot>,
         registry: RegistryFeed,
     ) -> Self {
         let mut net = Network::default();
-        let clickhouse =
-            config.clickhouse.as_ref().map(|ch| Clickhouse::new(&mut net, ch, config, orders));
+        let clickhouses = config
+            .clickhouse
+            .iter()
+            .map(|ch| Clickhouse::new(&mut net, ch, config, orders.clone()))
+            .collect();
         let permissions = config.block_engine.as_ref().map(|engine| {
             PermissionReader::new(&mut net, &engine.postgres, &config.preconf_addrs, permissions_tx)
         });
-        Self { net, permissions, clickhouse, registry }
+        Self { net, permissions, clickhouses, registry }
+    }
+
+    fn poll_network(&mut self) {
+        self.net.poll_with(|event| {
+            if let Some(reader) = &mut self.permissions &&
+                reader.on_event(&event)
+            {
+                return;
+            }
+            for ch in &mut self.clickhouses {
+                if ch.data.on_event(&event) {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -83,59 +101,82 @@ impl Tile<RelaySpine> for GathererTile {
         let now = adapter.ingestion_t().internal();
         self.registry.poll(now);
 
-        self.net.poll_with(|event| {
-            if let Some(reader) = &mut self.permissions &&
-                reader.on_event(&event)
-            {
-                return;
-            }
-            if let Some(ch) = &mut self.clickhouse {
-                ch.data.on_event(&event);
-            }
-        });
+        self.poll_network();
         if let Some(reader) = &mut self.permissions {
             reader.drive(&mut self.net);
         }
-        if let Some(ch) = self.clickhouse.as_mut() {
+        if !self.clickhouses.is_empty() {
             adapter.consume(|event: BlockEngineErrorTelemetry, _| {
-                ch.data.new_block_engine_error(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_block_engine_error(&event);
+                }
             });
             adapter.consume(|event: ConnectorHandshakeTelemetry, _| {
-                ch.data.new_connector_handshake(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_connector_handshake(&event);
+                }
             });
             adapter.consume(|event: ConnectorStatTelemetry, _| {
-                ch.data.new_connector_stat(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_connector_stat(&event);
+                }
+            });
+            adapter.consume(|event: SlotInfoTelemetry, _| {
+                for ch in &mut self.clickhouses {
+                    ch.data.new_slot_info(&event);
+                }
             });
             adapter.consume(|event: MiniBlockTelemetry, _| {
-                ch.data.new_mini_block_event(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_mini_block_event(&event);
+                }
             });
             adapter.consume(|event: RoundTelemetry, _| {
-                ch.data.new_round_event(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_round_event(&event);
+                }
             });
             adapter.consume(|order: MiniBlockOrderTelemetry, _| {
-                ch.data.new_mini_block_order(&order);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_mini_block_order(&order);
+                }
             });
             adapter.consume(|tx: StreamedTxTelemetry, _| {
-                ch.data.new_streamed_tx(&tx);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_streamed_tx(&tx);
+                }
             });
             adapter.consume(|event: ExecutionResultTelemetry, _| {
-                ch.data.new_execution_result(&event);
+                for ch in &mut self.clickhouses {
+                    ch.data.new_execution_result(&event);
+                }
             });
-            ch.poll(&mut self.net, now);
+            for ch in &mut self.clickhouses {
+                ch.poll(&mut self.net, now);
+            }
         }
     }
 
     fn teardown(mut self, adapter: &mut SpineAdapter<RelaySpine>) {
         self.loop_body(adapter);
-        let Some(mut ch) = self.clickhouse else { return };
+        if self.clickhouses.is_empty() {
+            return;
+        }
         let deadline = Instant::now() + Nanos::from_secs(90);
-        while !ch.data.is_empty() && Instant::now() < deadline {
-            self.net.poll_with(|event| ch.data.on_event(&event));
-            ch.data.tick(&mut self.net);
+        while self.clickhouses.iter().any(|ch| !ch.data.is_empty()) && Instant::now() < deadline {
+            self.poll_network();
+            for ch in &mut self.clickhouses {
+                ch.data.tick(&mut self.net);
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if !ch.data.is_empty() {
-            error!("gatherer stopped with unflushed clickhouse rows");
+        for ch in &self.clickhouses {
+            if !ch.data.is_empty() {
+                error!(
+                    target = ch.data.target(),
+                    "gatherer stopped with unflushed clickhouse rows"
+                );
+            }
         }
     }
 }

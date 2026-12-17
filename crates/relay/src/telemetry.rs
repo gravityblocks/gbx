@@ -204,6 +204,21 @@ pub(crate) struct ConnectorStatTelemetry {
     pub(crate) value: u64,
 }
 
+/// A slot the sequencer's slot view moved to.
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub(crate) struct SlotInfoTelemetry {
+    /// When the slot started, by the relay's clock.
+    pub(crate) started_at: Nanos,
+    /// When the progress that moved the view arrived.
+    pub(crate) received_at: Nanos,
+    pub(crate) slot: u64,
+    #[type_hash(literal = "Address")]
+    pub(crate) leader: Address,
+    /// The leader's connector is active on this relay.
+    pub(crate) gbx: bool,
+}
+
 /// An accepted connector session handshake, with the effective Jito tip
 /// weight after any config override.
 #[derive(Clone, Copy, Debug, TypeHash)]

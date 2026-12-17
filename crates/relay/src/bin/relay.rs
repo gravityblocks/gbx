@@ -50,18 +50,22 @@ fn main() {
         info!(builder_id = %b.builder_id, address = %b.addr, auction = ?b.auction, "builder");
     }
 
-    if let Some(ch) = &config.clickhouse {
-        sync_migrations(ch);
-        info!(db = ch.database, "writing telemetry to clickhouse");
-    } else {
-        warn!("clickhouse write disabled; telemetry will be lost");
-    }
-
     let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
     let (added_tx, added_rx) = rtrb::RingBuffer::new(4);
     let (engine_added_tx, engine_added_rx) = rtrb::RingBuffer::new(4);
     let engine_added_tx = config.block_engine.is_some().then_some(engine_added_tx);
     let registry = RegistryFeed::new(&config, added_tx, engine_added_tx);
+    if config.clickhouse.is_empty() {
+        warn!("clickhouse write disabled; telemetry will be lost");
+    } else {
+        sync_migrations(&config.clickhouse);
+        for ch in &config.clickhouse {
+            info!(target = %ch.target(), "writing telemetry to clickhouse");
+        }
+    }
+    if config.block_engine.is_none() {
+        info!("BlockEngine disabled");
+    }
     spawn_http_servers(config.metrics_listen_addr(), config.admin_listen_addr(), control_tx);
 
     let spine = RelaySpine::new(None);
@@ -70,7 +74,7 @@ fn main() {
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
         let (permissions_tx, permissions_rx) = rtrb::RingBuffer::new(4);
         attach_tile(
-            GathererTile::new(&config, order_store.reader(), permissions_tx, registry),
+            GathererTile::new(&config, &order_store.reader(), permissions_tx, registry),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
@@ -81,8 +85,6 @@ fn main() {
                 spine,
                 TileConfig::new(engine.core, Some(ThreadNiceness::High)),
             );
-        } else {
-            info!("BlockEngine disabled");
         }
 
         attach_tile(
@@ -93,11 +95,17 @@ fn main() {
     });
 }
 
-fn sync_migrations(ch: &ClickhouseConfig) {
+/// Brings configured `ClickHouse` databases up to date before telemetry writes
+/// start.
+fn sync_migrations(targets: &[ClickhouseConfig]) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    if let Err(err) = runtime.block_on(gbx_relay::RELAY_MIGRATIONS.sync(&ch.client())) {
-        warn!(%err, "migration sync failed");
-    }
+    runtime.block_on(async {
+        for ch in targets {
+            if let Err(err) = gbx_relay::RELAY_MIGRATIONS.sync(&ch.client()).await {
+                warn!(target = %ch.target(), %err, "migration sync failed");
+            }
+        }
+    });
 }
 
 fn spawn_http_servers(
