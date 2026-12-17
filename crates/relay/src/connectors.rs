@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
 
 use flux::{
     spine::SpineProducers,
@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use crate::{
     admin::{ControlMessage, KickConnectorResult},
     config::ConnectorConfig,
-    metrics::CONNECTOR_RTT_US,
+    metrics::{CONNECTOR_RTT_US, CONNECTOR_TCP_BBR},
     network::State,
     orders::Order,
     sequencer::Sequencer,
@@ -39,6 +39,137 @@ const CONNECTOR_AUTH_TIMEOUT: Nanos = Nanos::from_secs(10);
 /// kernel resends within about a round trip. Pongs do the same for progress.
 const LEADER_PING_INTERVAL: Nanos = Nanos::from_millis(5);
 
+/// Median idle RTT at or above which a connector TCP socket switches to BBR.
+const BBR_ENTER_RTT: Nanos = Nanos::from_millis(3);
+/// Median idle RTT below which a BBR socket returns to CUBIC after
+/// [`BBR_EXIT_HOLD`].
+const BBR_EXIT_RTT: Nanos = Nanos::from_micros(1_500);
+/// Sustained low-RTT duration required before switching back from BBR to CUBIC.
+const BBR_EXIT_HOLD: Nanos = Nanos::from_secs(300);
+/// Minimum spacing between idle RTT samples used for congestion control.
+const CC_MIN_SAMPLE_INTERVAL: Nanos = Nanos::from_millis(500);
+/// Gap after which cached RTT samples and low-RTT hold state are discarded.
+const CC_STALE_GAP: Nanos = Nanos::from_secs(30);
+/// Rolling window size for median idle RTT.
+const CC_RTT_WINDOW: usize = 11;
+/// Minimum idle RTT samples required before switching congestion control.
+const CC_MIN_SAMPLES: usize = 5;
+/// Backoff before retrying a failed `TCP_CONGESTION` switch.
+const CC_RETRY_BACKOFF: Nanos = Nanos::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpCongestion {
+    Cubic,
+    Bbr,
+}
+
+impl TcpCongestion {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr => "bbr",
+        }
+    }
+
+    fn from_kernel(name: &str) -> Option<Self> {
+        match name {
+            "cubic" => Some(Self::Cubic),
+            "bbr" => Some(Self::Bbr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TcpCongestionTracker {
+    current: Option<TcpCongestion>,
+    initialized: bool,
+    unsupported: bool,
+    desired: Option<TcpCongestion>,
+    last_median: Option<Nanos>,
+    samples: [Nanos; CC_RTT_WINDOW],
+    len: usize,
+    head: usize,
+    last_sample_at: Option<Instant>,
+    below_exit_since: Option<Instant>,
+    retry_after: Option<Instant>,
+}
+
+impl TcpCongestionTracker {
+    fn reset(&mut self) {
+        *self = Self { unsupported: self.unsupported, ..Self::default() };
+    }
+
+    const fn current_name(&self) -> &'static str {
+        if !self.initialized {
+            return "unknown";
+        }
+        match self.current {
+            Some(cc) => cc.as_str(),
+            None => "other",
+        }
+    }
+
+    fn observe_idle_rtt(&mut self, now: Instant, rtt: Duration) {
+        if self.unsupported {
+            return;
+        }
+        if let Some(last) = self.last_sample_at {
+            let elapsed = Nanos::from(now.saturating_sub(last));
+            if elapsed < CC_MIN_SAMPLE_INTERVAL {
+                return;
+            }
+            if elapsed >= CC_STALE_GAP {
+                self.len = 0;
+                self.head = 0;
+                self.below_exit_since = None;
+            }
+        }
+        self.last_sample_at = Some(now);
+        self.samples[self.head] = Nanos::from(rtt);
+        self.head = (self.head + 1) % CC_RTT_WINDOW;
+        self.len = (self.len + 1).min(CC_RTT_WINDOW);
+        if self.len < CC_MIN_SAMPLES {
+            return;
+        }
+
+        let median = self.median_rtt();
+        self.last_median = Some(median);
+        if median >= BBR_ENTER_RTT {
+            self.below_exit_since = None;
+            self.desired = Some(TcpCongestion::Bbr);
+        } else if median < BBR_EXIT_RTT {
+            let since = *self.below_exit_since.get_or_insert(now);
+            if Nanos::from(now.saturating_sub(since)) >= BBR_EXIT_HOLD {
+                self.desired = Some(TcpCongestion::Cubic);
+            }
+        } else {
+            self.below_exit_since = None;
+        }
+    }
+
+    fn median_rtt(&self) -> Nanos {
+        let mut scratch = self.samples;
+        let active = &mut scratch[..self.len];
+        let mid = self.len / 2;
+        *active.select_nth_unstable(mid).1
+    }
+
+    fn pending_target(&self, now: Instant) -> Option<TcpCongestion> {
+        if self.unsupported {
+            return None;
+        }
+        let desired = self.desired?;
+        if self.current == Some(desired) {
+            return None;
+        }
+        if self.retry_after.is_some_and(|after| now < after) {
+            return None;
+        }
+        Some(desired)
+    }
+}
+
 pub(crate) struct ConnectorInfo {
     pub(crate) expected_identity: Address,
     /// Encoded `RelayToBuilder::ConnectorInfoV2`; empty until a session is
@@ -50,9 +181,11 @@ pub(crate) struct ConnectorInfo {
     /// closes with the session.
     flow_token: Option<Token>,
     peer_addr: Option<SocketAddr>,
-    /// The oldest unanswered ping.
-    pending_ping: Option<(u64, Instant)>,
+    /// The oldest unanswered ping: `(sequence, sent_at, sent_while_idle)`.
+    pending_ping: Option<(u64, Instant, bool)>,
     pub(crate) rtt_metric: prometheus::Histogram,
+    bbr_metric: prometheus::IntGauge,
+    tcp_cc: TcpCongestionTracker,
     pub(crate) disable_preconfs: bool,
     /// The graphs sent since the last plain graph, if any.
     pub(crate) chain: Option<Chain>,
@@ -68,18 +201,19 @@ pub(crate) struct Chain {
 }
 
 impl ConnectorInfo {
-    /// The round trip `sequence`'s pong answers, if it answers a pending ping.
-    fn record_rtt(&mut self, sequence: u64) -> Option<Duration> {
+    /// The round trip `sequence`'s pong answers and whether the ping was sent
+    /// while idle, if it answers a pending ping.
+    fn record_rtt(&mut self, sequence: u64) -> Option<(Duration, bool)> {
         // The connector answers only the last ping it read in a poll, so a
         // later pong answers the pending ping too. Pongs to pings sent while
         // one was pending are older, and ignored.
-        if let Some((pending, sent_at)) = self.pending_ping &&
+        if let Some((pending, sent_at, sent_idle)) = self.pending_ping &&
             pending <= sequence
         {
             self.pending_ping = None;
             let rtt = sent_at.elapsed();
             self.rtt_metric.observe(rtt.as_micros());
-            return Some(rtt);
+            return Some((rtt, sent_idle));
         }
         None
     }
@@ -116,6 +250,9 @@ pub(crate) struct Connectors {
 
     to_send: Vec<(Token, ToConnector)>,
     to_disconnect: Vec<Token>,
+    /// Connector indices whose TCP congestion control should be inspected or
+    /// switched on the next idle flush.
+    cc_checks_due: Vec<usize>,
 }
 
 impl Connectors {
@@ -148,6 +285,7 @@ impl Connectors {
             shred_receivers_due: Vec::with_capacity(configs.len()),
             to_send: Vec::with_capacity(configs.len()),
             to_disconnect: Vec::with_capacity(configs.len()),
+            cc_checks_due: Vec::with_capacity(configs.len()),
         };
         for config in configs {
             connectors.add(config);
@@ -170,6 +308,8 @@ impl Connectors {
             peer_addr: None,
             pending_ping: None,
             rtt_metric: CONNECTOR_RTT_US.with_label_values(&[&c.identity.to_string()]),
+            bbr_metric: CONNECTOR_TCP_BBR.with_label_values(&[&c.identity.to_string()]),
+            tcp_cc: TcpCongestionTracker::default(),
             disable_preconfs: c.disable_preconfs,
             chain: None,
         });
@@ -202,13 +342,19 @@ impl Connectors {
         if ping_all || ping_leaders {
             let sequence = self.next_ping;
             self.next_ping = sequence.wrapping_add(1);
-            for info in &mut self.infos {
+            for (idx, info) in self.infos.iter_mut().enumerate() {
                 let Some(token) = info.token else { continue };
-                if !ping_all && sequencer.leader_state(&info.expected_identity).is_none() {
+                let idle = sequencer.leader_state(&info.expected_identity).is_none();
+                if !ping_all && idle {
                     continue;
                 }
+                if ping_all && idle && info.tcp_cc.pending_target(now).is_some() {
+                    if !self.cc_checks_due.contains(&idx) {
+                        self.cc_checks_due.push(idx);
+                    }
+                }
                 if sequencer.is_connected(&info.expected_identity) {
-                    info.pending_ping.get_or_insert((sequence, now));
+                    info.pending_ping.get_or_insert((sequence, now, idle));
                 } else {
                     info.pending_ping = None;
                 }
@@ -272,6 +418,11 @@ impl Connectors {
                 info.pending_ping = None;
                 info.peer_addr = Some(peer_addr);
                 info.chain = None;
+                info.tcp_cc.reset();
+                info.bbr_metric.set(0);
+                if !self.cc_checks_due.contains(&idx) {
+                    self.cc_checks_due.push(idx);
+                }
                 let previous_flow = info.flow_token.take();
                 if let Some(previous) = info.token.replace(token) {
                     warn!(identity = %info.expected_identity, "connector reconnected; closing its previous session");
@@ -404,6 +555,8 @@ impl Connectors {
         info.token = None;
         info.peer_addr = None;
         info.serialized_info.clear();
+        info.tcp_cc.reset();
+        info.bbr_metric.set(0);
         if let Some(flow) = info.flow_token.take() {
             self.token_to_info.remove(&flow);
             self.to_disconnect.push(flow);
@@ -437,6 +590,7 @@ impl Connectors {
                 connected = info.token.is_some(),
                 flow = info.flow_token.is_some(),
                 active = sequencer.is_connected(&info.expected_identity),
+                tcp_cc = info.tcp_cc.current_name(),
                 "connector status"
             );
         }
@@ -473,6 +627,78 @@ impl Connectors {
     pub(crate) fn queue_to(&mut self, idx: usize, message: RelayToConnector<'static>) {
         if let Some(token) = self.infos[idx].token {
             self.queue(token, message);
+        }
+    }
+
+    /// Inspects initial kernel TCP congestion control and applies pending
+    /// `cubic` <-> `bbr` transitions while connectors are idle.
+    pub(crate) fn sync_tcp_congestion(
+        &mut self,
+        net: &Network,
+        now: Instant,
+        sequencer: &Sequencer,
+    ) {
+        if self.cc_checks_due.is_empty() {
+            return;
+        }
+        for idx in self.cc_checks_due.drain(..) {
+            let info = &mut self.infos[idx];
+            let Some(token) = info.token else { continue };
+            if !info.tcp_cc.initialized {
+                match net.tcp_congestion(token) {
+                    Ok(name) => {
+                        let current = TcpCongestion::from_kernel(&name);
+                        info.tcp_cc.current = current;
+                        info.bbr_metric.set(i64::from(current == Some(TcpCongestion::Bbr)));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                        info.tcp_cc.unsupported = true;
+                    }
+                    Err(err) => {
+                        warn!(
+                            identity = %info.expected_identity,
+                            %err,
+                            "failed to read connector TCP congestion control"
+                        );
+                    }
+                }
+                info.tcp_cc.initialized = true;
+            }
+            let Some(target) = info.tcp_cc.pending_target(now) else { continue };
+            if sequencer.leader_state(&info.expected_identity).is_some() {
+                continue;
+            }
+            if net.pending_write_bytes(token) != Some(0) {
+                continue;
+            }
+            match net.set_tcp_congestion(token, target.as_str()) {
+                Ok(()) => {
+                    let prev = info.tcp_cc.current;
+                    info.tcp_cc.current = Some(target);
+                    info.tcp_cc.retry_after = None;
+                    info.bbr_metric.set(i64::from(target == TcpCongestion::Bbr));
+                    info!(
+                        identity = %info.expected_identity,
+                        from = prev.map_or("other", TcpCongestion::as_str),
+                        to = target.as_str(),
+                        median_rtt_us = info.tcp_cc.last_median.map(|rtt| rtt.as_micros_u64()),
+                        "switched connector TCP congestion control"
+                    );
+                }
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    info.tcp_cc.unsupported = true;
+                }
+                Err(err) => {
+                    if info.tcp_cc.retry_after.replace(now + CC_RETRY_BACKOFF).is_none() {
+                        warn!(
+                            identity = %info.expected_identity,
+                            target = target.as_str(),
+                            %err,
+                            "failed to switch connector TCP congestion control"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -665,8 +891,11 @@ impl State {
             // nothing here: Agave cranks the Jito tip programs itself.
             ConnectorToRelay::ReadyForTips(_) | ConnectorToRelay::CrankBundle(_) => {}
             ConnectorToRelay::Pong(sequence) => {
-                if let Some(rtt) = self.connectors.infos[idx].record_rtt(sequence) {
+                if let Some((rtt, sent_idle)) = self.connectors.infos[idx].record_rtt(sequence) {
                     self.sequencer.on_rtt(&identity, rtt);
+                    if sent_idle && self.sequencer.leader_state(&identity).is_none() {
+                        self.connectors.infos[idx].tcp_cc.observe_idle_rtt(now, rtt);
+                    }
                 }
             }
             ConnectorToRelay::BlockEngineChallengeSignature { challenge, signature } => {
