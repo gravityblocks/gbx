@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use crate::{
     admin::{ControlMessage, KickConnectorResult},
     config::ConnectorConfig,
-    metrics::CONNECTOR_RTT_US,
+    metrics::{CONNECTOR_RTT_US, CONNECTOR_TCP_BBR},
     network::State,
     orders::Order,
     sequencer::Sequencer,
@@ -39,6 +39,22 @@ const CONNECTOR_AUTH_TIMEOUT: Nanos = Nanos::from_secs(10);
 /// kernel resends within about a round trip. Pongs do the same for progress.
 const LEADER_PING_INTERVAL: Nanos = Nanos::from_millis(5);
 
+/// Smoothed RTT at or above which a connector TCP socket switches to BBR.
+const BBR_ENTER_RTT: Nanos = Nanos::from_millis(4);
+/// Smoothed RTT below which a BBR socket returns to CUBIC after
+/// [`BBR_EXIT_HOLD`].
+const BBR_EXIT_RTT: Nanos = Nanos::from_micros(1_500);
+const BBR_ENTER_HOLD: Nanos = Nanos::from_secs(15);
+const BBR_EXIT_HOLD: Nanos = Nanos::from_secs(300);
+const CC_RETRY_BACKOFF: Nanos = Nanos::from_secs(60);
+
+#[derive(Default)]
+struct TcpCc {
+    active: Option<&'static str>,
+    pending: Option<(&'static str, Instant)>,
+    retry_after: Option<Instant>,
+}
+
 pub(crate) struct ConnectorInfo {
     pub(crate) expected_identity: Address,
     /// Encoded `RelayToBuilder::ConnectorInfoV2`; empty until a session is
@@ -53,6 +69,8 @@ pub(crate) struct ConnectorInfo {
     /// The oldest unanswered ping.
     pending_ping: Option<(u64, Instant)>,
     pub(crate) rtt_metric: prometheus::Histogram,
+    bbr_metric: prometheus::IntGauge,
+    tcp_cc: TcpCc,
     pub(crate) disable_preconfs: bool,
     /// The graphs sent since the last plain graph, if any.
     pub(crate) chain: Option<Chain>,
@@ -116,6 +134,7 @@ pub(crate) struct Connectors {
 
     to_send: Vec<(Token, ToConnector)>,
     to_disconnect: Vec<Token>,
+    cc_check_due: bool,
 }
 
 impl Connectors {
@@ -148,6 +167,7 @@ impl Connectors {
             shred_receivers_due: Vec::with_capacity(configs.len()),
             to_send: Vec::with_capacity(configs.len()),
             to_disconnect: Vec::with_capacity(configs.len()),
+            cc_check_due: false,
         };
         for config in configs {
             connectors.add(config);
@@ -170,6 +190,8 @@ impl Connectors {
             peer_addr: None,
             pending_ping: None,
             rtt_metric: CONNECTOR_RTT_US.with_label_values(&[&c.identity.to_string()]),
+            bbr_metric: CONNECTOR_TCP_BBR.with_label_values(&[&c.identity.to_string()]),
+            tcp_cc: TcpCc::default(),
             disable_preconfs: c.disable_preconfs,
             chain: None,
         });
@@ -199,6 +221,7 @@ impl Connectors {
         }
         let ping_all = self.ping_resend.fired_at(now);
         let ping_leaders = self.leader_ping_resend.fired_at(now);
+        self.cc_check_due |= ping_all;
         if ping_all || ping_leaders {
             let sequence = self.next_ping;
             self.next_ping = sequence.wrapping_add(1);
@@ -272,6 +295,8 @@ impl Connectors {
                 info.pending_ping = None;
                 info.peer_addr = Some(peer_addr);
                 info.chain = None;
+                info.tcp_cc = TcpCc::default();
+                info.bbr_metric.set(0);
                 let previous_flow = info.flow_token.take();
                 if let Some(previous) = info.token.replace(token) {
                     warn!(identity = %info.expected_identity, "connector reconnected; closing its previous session");
@@ -404,6 +429,8 @@ impl Connectors {
         info.token = None;
         info.peer_addr = None;
         info.serialized_info.clear();
+        info.tcp_cc = TcpCc::default();
+        info.bbr_metric.set(0);
         if let Some(flow) = info.flow_token.take() {
             self.token_to_info.remove(&flow);
             self.to_disconnect.push(flow);
@@ -437,6 +464,7 @@ impl Connectors {
                 connected = info.token.is_some(),
                 flow = info.flow_token.is_some(),
                 active = sequencer.is_connected(&info.expected_identity),
+                tcp_cc = info.tcp_cc.active.unwrap_or("unknown"),
                 "connector status"
             );
         }
@@ -473,6 +501,92 @@ impl Connectors {
     pub(crate) fn queue_to(&mut self, idx: usize, message: RelayToConnector<'static>) {
         if let Some(token) = self.infos[idx].token {
             self.queue(token, message);
+        }
+    }
+
+    /// Switches idle connector TCP sockets between `cubic` and `bbr` based on
+    /// smoothed ping RTT.
+    pub(crate) fn sync_tcp_congestion(
+        &mut self,
+        net: &Network,
+        now: Instant,
+        sequencer: &Sequencer,
+    ) {
+        if !std::mem::take(&mut self.cc_check_due) {
+            return;
+        }
+        for info in &mut self.infos {
+            let Some(token) = info.token else { continue };
+            if info.tcp_cc.active.is_none() {
+                info.tcp_cc.active = match net.tcp_congestion(token).as_deref() {
+                    Ok("cubic") => Some("cubic"),
+                    Ok("bbr") => Some("bbr"),
+                    Ok(_) => Some("other"),
+                    Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                        Some("unsupported")
+                    }
+                    Err(_) => continue,
+                };
+                info.bbr_metric.set(i64::from(info.tcp_cc.active == Some("bbr")));
+            }
+            if info.tcp_cc.active == Some("unsupported") {
+                continue;
+            }
+            let Some(srtt) = sequencer.srtt(&info.expected_identity).map(Nanos::from) else {
+                continue;
+            };
+            let want = if srtt >= BBR_ENTER_RTT {
+                Some(("bbr", BBR_ENTER_HOLD))
+            } else if srtt < BBR_EXIT_RTT {
+                Some(("cubic", BBR_EXIT_HOLD))
+            } else {
+                None
+            };
+            let Some((target, hold)) =
+                want.filter(|(target, _)| Some(*target) != info.tcp_cc.active)
+            else {
+                info.tcp_cc.pending = None;
+                continue;
+            };
+            let since = match info.tcp_cc.pending {
+                Some((prev, since)) if prev == target => since,
+                _ => {
+                    info.tcp_cc.pending = Some((target, now));
+                    continue;
+                }
+            };
+            if Nanos::from(now.saturating_sub(since)) < hold ||
+                info.tcp_cc.retry_after.is_some_and(|after| now < after) ||
+                sequencer.leader_state(&info.expected_identity).is_some() ||
+                net.pending_write_bytes(token) != Some(0)
+            {
+                continue;
+            }
+            match net.set_tcp_congestion(token, target) {
+                Ok(()) => {
+                    let from = info.tcp_cc.active.replace(target);
+                    info.tcp_cc.pending = None;
+                    info.tcp_cc.retry_after = None;
+                    info.bbr_metric.set(i64::from(target == "bbr"));
+                    info!(
+                        identity = %info.expected_identity,
+                        from = from.unwrap_or("unknown"),
+                        to = target,
+                        srtt_us = srtt.as_micros_u64(),
+                        "switched connector TCP congestion control"
+                    );
+                }
+                Err(err) => {
+                    if info.tcp_cc.retry_after.replace(now + CC_RETRY_BACKOFF).is_none() {
+                        warn!(
+                            identity = %info.expected_identity,
+                            target,
+                            %err,
+                            "failed to switch connector TCP congestion control"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -210,6 +210,7 @@ impl State {
     fn flush(
         &mut self,
         net: &mut Network,
+        now: Instant,
         jito_client: &mut GrpcClient,
         p: &RelaySpineProducers,
         lap: &mut Lap,
@@ -219,6 +220,9 @@ impl State {
         }
         if let Some(receiver) = &mut self.jito_receiver {
             receiver.flush(jito_client, net);
+        }
+        if self.events.is_empty() && self.sequencer.is_idle() {
+            self.connectors.sync_tcp_congestion(net, now, &self.sequencer);
         }
         self.connectors.flush(net);
         lap.record(&mut self.stats.connectors_flush);
@@ -681,7 +685,7 @@ impl Tile<RelaySpine> for NetworkTile {
         lap.record(&mut self.state.stats.poll);
 
         self.state.tick(now, &mut self.jito_client, &mut lap);
-        self.state.flush(&mut self.net, &mut self.jito_client, &adapter.producers, &mut lap);
+        self.state.flush(&mut self.net, now, &mut self.jito_client, &adapter.producers, &mut lap);
 
         if self.state.sequencer.is_idle() {
             self.state.order_store.trim();
