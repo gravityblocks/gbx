@@ -111,6 +111,9 @@ impl PermissionReader {
             .with_parameter("statement_timeout", &format!("{QUERY_TIMEOUT_SECS}s"));
         if let Some(name) = &config.tls_server_name {
             client = client.with_ssl_mode(SslMode::Require).with_server_name(name);
+            if let Some(tls) = config.load_tls_config() {
+                client = client.with_tls_config(tls);
+            }
         }
         client.connect(net);
         let now = Instant::now();

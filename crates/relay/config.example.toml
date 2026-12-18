@@ -71,6 +71,8 @@ user = "relay"
 password = "env:RELAY_POSTGRES_PASSWORD"
 # Set this to require verified TLS. Omit only on a trusted plaintext connection.
 # tls_server_name = "postgres.example.com"
+# Optional PEM bundle of trusted roots. Replaces the default roots and requires tls_server_name.
+# tls_ca_path = "/etc/ssl/postgres-ca.pem"
 # Permissions start empty and refresh every 5 seconds. A failed read keeps
 # the last successful snapshot until a new one arrives or the relay restarts.
 

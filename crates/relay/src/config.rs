@@ -10,7 +10,7 @@ use std::{
 
 use flux::utils::ArrayStr;
 use flux_network::tls::{
-    ServerConfig,
+    ClientConfig, ServerConfig,
     rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 pub use gbx_common::registry::{
@@ -214,6 +214,32 @@ pub(crate) struct PostgresConfig {
     /// When set, require TLS and verify the server certificate against this
     /// name.
     pub(crate) tls_server_name: Option<String>,
+    #[serde(skip_serializing)]
+    tls_ca_path: Option<PathBuf>,
+}
+
+impl PostgresConfig {
+    pub(crate) fn load_tls_config(&self) -> Option<Arc<ClientConfig>> {
+        let path = self.tls_ca_path.as_ref()?;
+        let mut roots = rustls::RootCertStore::empty();
+        let certs: Vec<_> = CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect)
+            .unwrap_or_else(|e| panic!("reading Postgres CA bundle {}: {e}", path.display()));
+        for cert in certs {
+            roots.add(cert).unwrap_or_else(|e| {
+                panic!("invalid Postgres CA certificate in {}: {e}", path.display())
+            });
+        }
+        assert!(!roots.is_empty(), "no certificates in Postgres CA bundle {}", path.display());
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports standard TLS")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Some(Arc::new(config))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -294,6 +320,12 @@ impl Config {
             self.preconf_addrs.is_empty() || self.block_engine.is_some(),
             "preconf_addrs requires [block_engine]: its tile sends the preconfirmations"
         );
+        if let Some(engine) = &self.block_engine {
+            eyre::ensure!(
+                engine.postgres.tls_ca_path.is_none() || engine.postgres.tls_server_name.is_some(),
+                "block_engine.postgres.tls_ca_path requires tls_server_name"
+            );
+        }
         for (index, dest) in self.preconf_addrs.iter().enumerate() {
             eyre::ensure!(
                 self.preconf_addrs[..index].iter().all(|other| other.addr != dest.addr),
