@@ -5,19 +5,20 @@ use std::{
 
 use flux::{
     spine::SpineProducers,
-    timing::{Duration, Instant, Nanos, Repeater},
+    timing::{Duration, Instant, Nanos},
     type_hash_derive::TypeHash,
     utils::ArrayStr,
 };
 use flux_network::{
-    Network, NetworkCore, NetworkEvent, PayloadBuf,
-    grpc::{Code, GrpcConfig, GrpcServer, Request, Response, Status, Stream},
+    Network, NetworkCore, NetworkEvent, PayloadBuf, Token,
+    grpc::{Closed, Code, GrpcConfig, GrpcServer, Request, Response, Status, Stream},
 };
 use gbx_types::{
     BundleId,
     ffi_safety::FfiOption,
     wire::{WireSharableBundle, WireSharableTx},
 };
+use rustc_hash::FxHashMap;
 use solana_address::Address;
 use solana_message::{MESSAGE_VERSION_PREFIX, v1::V1_PREFIX};
 use solana_signature::SIGNATURE_BYTES;
@@ -26,6 +27,7 @@ use tracing::{info, warn};
 use crate::{
     config::{BlockEngineConfig, ConnectorConfig},
     order_store::OrderHandle,
+    permissions::Searchers,
     spine::RelaySpineProducers,
     telemetry::{BlockEngineErrorTelemetry, record_streamed_order},
 };
@@ -61,12 +63,10 @@ const IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 
 mod auth;
 pub(crate) mod proto;
-mod registered_searchers;
 mod tile;
 
 use auth::AuthState;
 use proto::{put_bytes, put_header, put_new_slot, put_packet, put_round_opened, put_uint};
-use registered_searchers::{Searchers, spawn_searcher_updates};
 pub use tile::GrpcTile;
 
 /// A connector's first-seen order to stream, its bytes in the order store.
@@ -111,7 +111,6 @@ pub(crate) enum AuctionEventKind {
 pub(crate) struct BlockEngine {
     grpc: GrpcServer,
     service: Service,
-    searcher_updates: rtrb::Consumer<Searchers>,
     buf: Vec<u8>,
     /// Each connector's identity and its transactions since the last flush, by
     /// connector index.
@@ -128,32 +127,42 @@ struct Service {
     auctions: Topic,
 }
 
+#[derive(Clone, Copy)]
+enum Feed {
+    Mempool,
+    Bundles,
+    Auctions,
+}
+
+impl Feed {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mempool => "mempool",
+            Self::Bundles => "bundles",
+            Self::Auctions => "auctions",
+        }
+    }
+}
+
 struct Topic {
-    name: &'static str,
-    /// Only searchers with mempool access may subscribe.
-    mempool_only: bool,
-    subscribers: Vec<Subscriber>,
-    heartbeat: Repeater,
+    feed: Feed,
+    subscribers: FxHashMap<Stream, Subscriber>,
+    by_validator: FxHashMap<Address, Vec<Stream>>,
 }
 
 struct Subscriber {
-    stream: Stream,
+    connection: Token,
     searcher: Address,
     peer_addr: SocketAddr,
-    /// Connector identities whose orders this stream leaves out.
-    denied_identities: Vec<Address>,
 }
 
 impl BlockEngine {
     pub(crate) fn new(
         net: &mut NetworkCore,
         config: &BlockEngineConfig,
-        clickhouse: clickhouse::Client,
         connectors: &[ConnectorConfig],
         added: rtrb::Consumer<Box<[Address]>>,
     ) -> Self {
-        let (searchers, searcher_updates) = spawn_searcher_updates(clickhouse)
-            .expect("failed to load BlockEngine registered searchers from ClickHouse");
         let mut grpc = GrpcServer::new(net, GrpcConfig {
             max_message_size: MAX_REQUEST_BYTES,
             max_queued_bytes: MAX_QUEUED_BYTES,
@@ -174,12 +183,11 @@ impl BlockEngine {
         Self {
             grpc,
             service: Service {
-                auth: AuthState::new(searchers, &config.load_or_create_auth_key()),
-                mempool: Topic::new("mempool", true),
-                bundles: Topic::new("bundles", true),
-                auctions: Topic::new("auctions", false),
+                auth: AuthState::new(Searchers::default(), &config.load_or_create_auth_key()),
+                mempool: Topic::new(Feed::Mempool),
+                bundles: Topic::new(Feed::Bundles),
+                auctions: Topic::new(Feed::Auctions),
             },
-            searcher_updates,
             buf: Vec::with_capacity(4_096),
             tx_batches: connectors
                 .iter()
@@ -204,8 +212,12 @@ impl BlockEngine {
         p: &RelaySpineProducers,
     ) -> bool {
         let service = &mut self.service;
+        if let NetworkEvent::Disconnected { token, .. } = *event {
+            service.disconnect(token);
+        }
         self.grpc.on_event(event, |request, reply| {
-            service.route(request, reply, now).unwrap_or_else(|status| {
+            let NetworkEvent::Message { token, .. } = *event else { unreachable!() };
+            service.route(token, request, reply, now).unwrap_or_else(|status| {
                 if status.code == Code::ResourceExhausted {
                     // TODO: Sample rate-limit errors and write them to
                     // ClickHouse.
@@ -243,26 +255,9 @@ impl BlockEngine {
             "block engine status"
         );
         for topic in [mempool, bundles, auctions] {
-            for sub in &topic.subscribers {
-                info!(topic = topic.name, searcher = %sub.searcher, peer_addr = %sub.peer_addr, "block engine subscriber");
+            for sub in topic.subscribers.values() {
+                info!(topic = topic.feed.name(), searcher = %sub.searcher, peer_addr = %sub.peer_addr, "block engine subscriber");
             }
-        }
-    }
-
-    /// Applies searcher updates and sends heartbeats to idle streams.
-    pub(crate) fn tick(&mut self, now: Instant) {
-        while let Ok(searchers) = self.searcher_updates.pop() {
-            self.refresh(searchers);
-        }
-        self.take_added();
-        let Service { mempool, bundles, .. } = &mut self.service;
-        if mempool.heartbeat.fired_at(now) {
-            mempool.send_public(&mut self.grpc, &[]);
-        }
-        if bundles.heartbeat.fired_at(now) {
-            self.buf.clear();
-            put_header(&mut self.buf);
-            bundles.send_public(&mut self.grpc, &self.buf);
         }
     }
 
@@ -295,7 +290,7 @@ impl BlockEngine {
     /// Streams `order`, whose transactions are `bytes`.
     pub(crate) fn on_order(&mut self, order: &MempoolOrder, bytes: &[u8], p: &RelaySpineProducers) {
         if order.connector >= self.tx_batches.len() {
-            // Its connector was added since the last `tick`: the watcher
+            // Its connector was added since the loop started: the watcher
             // queues an addition here before the network tile can see it.
             self.take_added();
         }
@@ -332,7 +327,13 @@ impl BlockEngine {
             return;
         }
         encode_auction_event(&mut self.buf, event);
-        auctions.send_public(&mut self.grpc, &self.buf);
+        auctions.subscribers.retain(|&stream, sub| {
+            let Err(closed) = self.grpc.send(stream, &self.buf) else { return true };
+            if closed == Closed::Lagged {
+                warn!(searcher = %sub.searcher, peer_addr = %sub.peer_addr, topic = "auctions", "subscription lagged");
+            }
+            false
+        });
     }
 
     /// Batches `tx` into `connector`'s notification, sent at the end of the
@@ -361,73 +362,69 @@ impl BlockEngine {
         self.service.bundles.send_flow(&mut self.grpc, &self.buf, identity);
     }
 
-    /// Ends the streams of searchers that lost access, and updates the rest's
-    /// denied identities.
+    /// Revoke lost subscriptions and replace the grants of every surviving
+    /// stream.
     fn refresh(&mut self, searchers: Searchers) {
         let Service { auth, mempool, bundles, auctions } = &mut self.service;
         auth.refresh(searchers);
         info!(registered = auth.num_searchers(), "registered searchers refreshed");
         for topic in [mempool, bundles, auctions] {
-            let mut i = 0;
-            while i < topic.subscribers.len() {
-                let sub = &mut topic.subscribers[i];
-                if let Some(denied) = auth.access(&sub.searcher, topic.mempool_only) {
-                    denied.clone_into(&mut sub.denied_identities);
-                    i += 1;
-                } else {
-                    let sub = topic.subscribers.swap_remove(i);
-                    info!(searcher = %sub.searcher, peer_addr = %sub.peer_addr, topic = topic.name, "subscription revoked");
-                    let _ = self.grpc.finish(sub.stream, &Status::ok());
+            topic.by_validator.values_mut().for_each(Vec::clear);
+            topic.subscribers.retain(|&stream, sub| {
+                let Some(validators) = auth.access(&sub.searcher, topic.feed) else {
+                    info!(searcher = %sub.searcher, peer_addr = %sub.peer_addr, topic = topic.feed.name(), "subscription revoked");
+                    let _ = self.grpc.finish(stream, &Status::ok());
+                    return false;
+                };
+                for &identity in validators {
+                    topic.by_validator.entry(identity).or_default().push(stream);
                 }
-            }
+                true
+            });
+            topic.by_validator.retain(|_, streams| !streams.is_empty());
         }
     }
 }
 
 impl Topic {
-    fn new(name: &'static str, mempool_only: bool) -> Self {
-        const HEARTBEAT_INTERVAL_SECS: u64 = 10;
-
-        let mut heartbeat = Repeater::every(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-        heartbeat.reset();
-        Self { name, mempool_only, subscribers: Vec::with_capacity(2), heartbeat }
+    fn new(feed: Feed) -> Self {
+        Self { feed, subscribers: FxHashMap::default(), by_validator: FxHashMap::default() }
     }
 
-    /// Sends order flow from `connector` to each subscriber not denied it.
-    fn send_flow(&mut self, grpc: &mut GrpcServer, message: &[u8], connector: &Address) {
-        self.send_where(grpc, message, |sub| !sub.denied_identities.contains(connector));
-    }
-
-    /// Sends `message`, which carries no order flow, to every subscriber.
-    fn send_public(&mut self, grpc: &mut GrpcServer, message: &[u8]) {
-        self.send_where(grpc, message, |_| true);
-    }
-
-    fn send_where(
-        &mut self,
-        grpc: &mut GrpcServer,
-        message: &[u8],
-        to: impl Fn(&Subscriber) -> bool,
-    ) {
-        self.heartbeat.reset();
-        let mut i = 0;
-        while i < self.subscribers.len() {
-            if !to(&self.subscribers[i]) {
-                i += 1;
-                continue;
-            }
-            match grpc.send(self.subscribers[i].stream, message) {
-                Ok(()) => i += 1,
-                Err(closed) => {
-                    let sub = self.subscribers.swap_remove(i);
-                    warn!(searcher = %sub.searcher, peer_addr = %sub.peer_addr, topic = self.name, ?closed, "subscription ended");
-                }
+    fn send_flow(&mut self, grpc: &mut GrpcServer, message: &[u8], identity: &Address) {
+        let Some(streams) = self.by_validator.get(identity) else { return };
+        let before = self.subscribers.len();
+        for &stream in streams {
+            let Err(closed) = grpc.send(stream, message) else { continue };
+            let removed = self.subscribers.remove(&stream);
+            if let (Closed::Lagged, Some(sub)) = (closed, removed) {
+                warn!(searcher = %sub.searcher, peer_addr = %sub.peer_addr, topic = self.feed.name(), "subscription lagged");
             }
         }
+        if self.subscribers.len() != before {
+            self.prune_closed();
+        }
+    }
+
+    fn prune_closed(&mut self) {
+        self.by_validator.retain(|_, streams| {
+            streams.retain(|stream| self.subscribers.contains_key(stream));
+            !streams.is_empty()
+        });
     }
 }
 
 impl Service {
+    fn disconnect(&mut self, connection: Token) {
+        for topic in [&mut self.mempool, &mut self.bundles, &mut self.auctions] {
+            let before = topic.subscribers.len();
+            topic.subscribers.retain(|_, sub| sub.connection != connection);
+            if topic.subscribers.len() != before {
+                topic.prune_closed();
+            }
+        }
+    }
+
     /// `status` for a request refused before its auth call or token was read,
     /// which counts against `peer`'s limit; the limit's own status past it.
     fn rejected(&mut self, peer: IpAddr, now: Nanos, status: Status) -> Status {
@@ -439,6 +436,7 @@ impl Service {
 
     fn route(
         &mut self,
+        connection: Token,
         request: &Request<'_>,
         reply: &mut PayloadBuf<'_>,
         now: Nanos,
@@ -484,17 +482,23 @@ impl Service {
             b"SubscribeAuctions" => &mut self.auctions,
             _ => return Err(Status::new(Code::Unimplemented, "")),
         };
-        let Some(denied) = self.auth.access(&searcher, topic.mempool_only) else {
-            warn!(%searcher, %peer_addr, topic = topic.name, "subscription rejected: no access");
+        let Some(validators) = self.auth.access(&searcher, topic.feed) else {
+            warn!(%searcher, %peer_addr, topic = topic.feed.name(), "subscription rejected: no access");
             return Err(Status::new(Code::PermissionDenied, "no access to this subscription"));
         };
-        info!(%searcher, %peer_addr, topic = topic.name, "subscription established");
-        topic.subscribers.push(Subscriber {
-            stream: request.stream(),
-            searcher,
-            peer_addr,
-            denied_identities: denied.to_vec(),
-        });
+        // Flux reports individual stream resets on the next send. Bound
+        // retained handles if a client repeatedly cancels while its
+        // feed is idle.
+        let limit = GrpcConfig::default().http2.max_concurrent_streams as usize;
+        if topic.subscribers.values().filter(|sub| sub.connection == connection).count() >= limit {
+            return Err(Status::new(Code::ResourceExhausted, "subscription limit, reconnect"));
+        }
+        info!(%searcher, %peer_addr, topic = topic.feed.name(), "subscription established");
+        let stream = request.stream();
+        topic.subscribers.insert(stream, Subscriber { connection, searcher, peer_addr });
+        for &identity in validators {
+            topic.by_validator.entry(identity).or_default().push(stream);
+        }
         Ok(Response::Stream)
     }
 }

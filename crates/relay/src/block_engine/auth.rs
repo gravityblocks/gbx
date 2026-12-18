@@ -17,13 +17,14 @@ use solana_signature::Signature;
 use tracing::warn;
 
 use super::{
+    Feed,
     proto::{
         GenerateAuthChallengeRequestView, GenerateAuthTokensRequestView, Out, ROLE_SEARCHER,
         RefreshAccessTokenRequestView, Token, put_auth_challenge_response,
         put_auth_tokens_response, put_refresh_access_token_response,
     },
-    registered_searchers::RegisteredSearcher,
 };
+use crate::permissions::Searchers;
 
 /// Authenticated requests per searcher per second.
 const REQUESTS_PER_SECOND: u32 = 1_000;
@@ -42,7 +43,7 @@ const TAG_LEN: usize = 32;
 const SEALED_LEN: usize = PUBKEY_LEN + SECONDS_LEN + TAG_LEN;
 
 pub(super) struct AuthState {
-    searchers: FxHashMap<Address, RegisteredSearcher>,
+    searchers: Searchers,
     keys: Keys,
     searcher_windows: FxHashMap<Address, RateWindow>,
     /// Requests counted against the peer limit in the window from
@@ -124,7 +125,7 @@ impl RateWindow {
 
 impl AuthState {
     /// `secret` is the auth key file's contents, 32 bytes or more.
-    pub(super) fn new(searchers: FxHashMap<Address, RegisteredSearcher>, secret: &[u8]) -> Self {
+    pub(super) fn new(searchers: Searchers, secret: &[u8]) -> Self {
         Self {
             searcher_windows: FxHashMap::with_capacity_and_hasher(searchers.len(), FxBuildHasher),
             peer_requests: FxHashMap::default(),
@@ -138,7 +139,7 @@ impl AuthState {
         self.searchers.len()
     }
 
-    pub(super) fn refresh(&mut self, searchers: FxHashMap<Address, RegisteredSearcher>) {
+    pub(super) fn refresh(&mut self, searchers: Searchers) {
         self.searchers = searchers;
         self.searcher_windows.retain(|pubkey, _| self.searchers.contains_key(pubkey));
     }
@@ -312,12 +313,17 @@ impl AuthState {
         Ok(())
     }
 
-    /// The connector identities denied to `pubkey`, if it is registered and,
-    /// for `mempool`, has mempool access.
-    pub(super) fn access(&self, pubkey: &Address, mempool: bool) -> Option<&[Address]> {
-        let searcher =
-            self.searchers.get(pubkey).filter(|searcher| !mempool || searcher.mempool_enabled)?;
-        Some(&searcher.denied_identities)
+    /// A registered key can receive auctions without any validator grants.
+    pub(super) fn access(&self, pubkey: &Address, feed: Feed) -> Option<&[Address]> {
+        let searcher = self.searchers.get(pubkey)?;
+        let validators = match feed {
+            // All loose transactions use TPU consent, including Jito packets
+            // and TPU receiver traffic, regardless of source URI.
+            Feed::Mempool => &searcher.tpu_relay,
+            Feed::Bundles => &searcher.bundles,
+            Feed::Auctions => return Some(&[]),
+        };
+        (!validators.is_empty()).then_some(validators)
     }
 }
 
@@ -380,16 +386,18 @@ mod tests {
     use solana_signer::Signer;
 
     use super::*;
-    use crate::block_engine::proto::{Value, fields, string, varint};
+    use crate::{
+        block_engine::proto::{Value, fields, string, varint},
+        permissions::RegisteredSearcher,
+    };
 
     const SECRET: [u8; 32] = [7; 32];
 
-    fn registered() -> RegisteredSearcher {
-        RegisteredSearcher { mempool_enabled: true, denied_identities: vec![] }
-    }
-
     fn state(searchers: &[&Keypair]) -> AuthState {
-        AuthState::new(searchers.iter().map(|s| (s.pubkey(), registered())).collect(), &SECRET)
+        AuthState::new(
+            searchers.iter().map(|s| (s.pubkey(), RegisteredSearcher::default())).collect(),
+            &SECRET,
+        )
     }
 
     fn peer(n: u8) -> IpAddr {
@@ -527,8 +535,10 @@ mod tests {
 
         let restarted = state(&[&searcher]);
         assert_eq!(access(&restarted, &second.value, at(102)), Ok(searcher.pubkey()));
-        let other_key =
-            AuthState::new(std::iter::once((searcher.pubkey(), registered())).collect(), &[8; 32]);
+        let other_key = AuthState::new(
+            std::iter::once((searcher.pubkey(), RegisteredSearcher::default())).collect(),
+            &[8; 32],
+        );
         assert_eq!(access(&other_key, &second.value, at(102)), Err(AuthError::InvalidToken));
     }
 

@@ -3,12 +3,14 @@ use flux::{
     tile::Tile,
     timing::{Duration, Instant, Nanos},
 };
+use flux_network::{Network, NetworkCore};
 use tracing::error;
 
 use crate::{
     config::{ClickhouseConfig, Config},
     gatherer::clickhouse_data::{ClickhouseData, HEALTH_INFO_INTERVAL},
     order_store::OrderReader,
+    permissions::{PermissionReader, PermissionSnapshot},
     registry::RegistryFeed,
     spine::RelaySpine,
     telemetry::{
@@ -18,9 +20,11 @@ use crate::{
     },
 };
 
-/// Watches the validator registry and, with `[clickhouse]` or `[[clickhouse]]`
-/// configured, writes the network and block-engine tiles' telemetry there.
+/// Watches the validator registry and shares one network poll between
+/// telemetry writes and relay permission reads.
 pub struct GathererTile {
+    net: Network,
+    permissions: Option<PermissionReader>,
     clickhouses: Vec<Clickhouse>,
     registry: RegistryFeed,
 }
@@ -34,23 +38,42 @@ struct Clickhouse {
 
 impl GathererTile {
     pub fn new(
-        instance_id: &str,
         config: &Config,
         orders: &OrderReader,
+        permissions_tx: rtrb::Producer<PermissionSnapshot>,
         registry: RegistryFeed,
     ) -> Self {
+        let mut net = Network::default();
         let clickhouses = config
             .clickhouse
             .iter()
-            .map(|ch| Clickhouse::new(instance_id.to_owned(), ch, config, orders.clone()))
+            .map(|ch| Clickhouse::new(&mut net, ch, config, orders.clone()))
             .collect();
-        Self { clickhouses, registry }
+        let permissions = config.block_engine.as_ref().map(|engine| {
+            PermissionReader::new(&mut net, &engine.postgres, &config.preconf_addrs, permissions_tx)
+        });
+        Self { net, permissions, clickhouses, registry }
+    }
+
+    fn poll_network(&mut self) {
+        self.net.poll_with(|event| {
+            if let Some(reader) = &mut self.permissions &&
+                reader.on_event(&event)
+            {
+                return;
+            }
+            for ch in &mut self.clickhouses {
+                if ch.data.on_event(&event) {
+                    break;
+                }
+            }
+        });
     }
 }
 
 impl Clickhouse {
     fn new(
-        instance_id: String,
+        net: &mut NetworkCore,
         ch_config: &ClickhouseConfig,
         config: &Config,
         orders: OrderReader,
@@ -59,16 +82,16 @@ impl Clickhouse {
             started_at: Nanos::now(),
             last_health_flush: Instant::now(),
             config_json: serde_json::to_string(config).unwrap_or_default(),
-            data: ClickhouseData::new(instance_id, ch_config, orders),
+            data: ClickhouseData::new(net, config.instance_id.clone(), ch_config, orders),
         }
     }
 
-    fn poll(&mut self, now: Instant) {
+    fn poll(&mut self, net: &mut NetworkCore, now: Instant) {
         if now.elapsed_since(self.last_health_flush) >= Duration::from(HEALTH_INFO_INTERVAL) {
             self.data.new_health_info(self.started_at, self.config_json.clone());
             self.last_health_flush = now;
         }
-        self.data.tick();
+        self.data.tick(net);
     }
 }
 
@@ -78,6 +101,10 @@ impl Tile<RelaySpine> for GathererTile {
         let now = adapter.ingestion_t().internal();
         self.registry.poll(now);
 
+        self.poll_network();
+        if let Some(reader) = &mut self.permissions {
+            reader.drive(&mut self.net);
+        }
         if !self.clickhouses.is_empty() {
             adapter.consume(|event: BlockEngineErrorTelemetry, _| {
                 for ch in &mut self.clickhouses {
@@ -125,7 +152,7 @@ impl Tile<RelaySpine> for GathererTile {
                 }
             });
             for ch in &mut self.clickhouses {
-                ch.poll(now);
+                ch.poll(&mut self.net, now);
             }
         }
     }
@@ -137,8 +164,9 @@ impl Tile<RelaySpine> for GathererTile {
         }
         let deadline = Instant::now() + Nanos::from_secs(90);
         while self.clickhouses.iter().any(|ch| !ch.data.is_empty()) && Instant::now() < deadline {
+            self.poll_network();
             for ch in &mut self.clickhouses {
-                ch.data.tick();
+                ch.data.tick(&mut self.net);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

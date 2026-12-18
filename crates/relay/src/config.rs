@@ -4,11 +4,13 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
 };
 
+use flux::utils::ArrayStr;
 use flux_network::tls::{
-    ServerConfig,
+    ClientConfig, ServerConfig,
     rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 pub use gbx_common::registry::{
@@ -20,7 +22,7 @@ use gbx_common::{
 use gbx_types::builder::messages::BuilderId;
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as};
+use serde_with::{DeserializeFromStr, DisplayFromStr, serde_as};
 use solana_address::Address;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -43,7 +45,7 @@ pub struct Config {
     pub block_engine: Option<BlockEngineConfig>,
     /// Where to send preconfirmations of dispatched mini-blocks, if anywhere.
     #[serde(default)]
-    pub(crate) preconf_addrs: Vec<SocketAddr>,
+    pub(crate) preconf_addrs: Vec<PreconfDestination>,
     pub logging: LoggingConfig,
     #[serde(default, deserialize_with = "deserialize_clickhouse")]
     pub clickhouse: Vec<ClickhouseConfig>,
@@ -67,6 +69,29 @@ pub struct Config {
     pub(crate) admin_listen_ip: IpAddr,
     #[serde(default = "default_admin_port")]
     pub(crate) admin_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct PreconfDestination {
+    pub(crate) distributor_id: DistributorId,
+    pub(crate) addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DeserializeFromStr, Serialize)]
+pub(crate) struct DistributorId(ArrayStr<40>);
+
+impl FromStr for DistributorId {
+    type Err = &'static str;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        let mut bytes = id.bytes();
+        if !bytes.next().is_some_and(|b| b.is_ascii_lowercase()) ||
+            !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("distributor_id must match [a-z][a-z0-9_]{0,39}");
+        }
+        ArrayStr::try_from(id).map(Self).map_err(|_| "distributor_id exceeds 40 characters")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -165,6 +190,7 @@ fn default_admin_listen_ip() -> IpAddr {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BlockEngineConfig {
+    pub(crate) postgres: PostgresConfig,
     /// Core the block engine tile is pinned to.
     pub core: usize,
     /// Plaintext gRPC address for the `searcher.SearcherService` API.
@@ -175,6 +201,45 @@ pub struct BlockEngineConfig {
     /// A file of 32 or more secret random bytes, which searchers' challenges
     /// and tokens are signed with. Written with a new random secret if missing.
     auth_key_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct PostgresConfig {
+    pub(crate) addr: SocketAddr,
+    pub(crate) database: String,
+    #[serde(skip_serializing)]
+    pub(crate) user: String,
+    #[serde(default, with = "env_string", skip_serializing)]
+    pub(crate) password: Option<SecretString>,
+    /// When set, require TLS and verify the server certificate against this
+    /// name.
+    pub(crate) tls_server_name: Option<String>,
+    #[serde(skip_serializing)]
+    tls_ca_path: Option<PathBuf>,
+}
+
+impl PostgresConfig {
+    pub(crate) fn load_tls_config(&self) -> Option<Arc<ClientConfig>> {
+        let path = self.tls_ca_path.as_ref()?;
+        let mut roots = rustls::RootCertStore::empty();
+        let certs: Vec<_> = CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect)
+            .unwrap_or_else(|e| panic!("reading Postgres CA bundle {}: {e}", path.display()));
+        for cert in certs {
+            roots.add(cert).unwrap_or_else(|e| {
+                panic!("invalid Postgres CA certificate in {}: {e}", path.display())
+            });
+        }
+        assert!(!roots.is_empty(), "no certificates in Postgres CA bundle {}", path.display());
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports standard TLS")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Some(Arc::new(config))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -244,12 +309,6 @@ impl Config {
             !self.admin_listen_ip.is_unspecified(),
             "admin_listen_ip must not be an unspecified address"
         );
-        if self.block_engine.is_some() {
-            eyre::ensure!(
-                !self.clickhouse.is_empty(),
-                "ClickHouse config is required for BlockEngine authentication"
-            );
-        }
         for (index, ch) in self.clickhouse.iter().enumerate() {
             let target = ch.target();
             eyre::ensure!(
@@ -261,10 +320,17 @@ impl Config {
             self.preconf_addrs.is_empty() || self.block_engine.is_some(),
             "preconf_addrs requires [block_engine]: its tile sends the preconfirmations"
         );
-        for (index, addr) in self.preconf_addrs.iter().enumerate() {
+        if let Some(engine) = &self.block_engine {
             eyre::ensure!(
-                !self.preconf_addrs[..index].contains(addr),
-                "duplicate preconf_addrs entry: {addr}"
+                engine.postgres.tls_ca_path.is_none() || engine.postgres.tls_server_name.is_some(),
+                "block_engine.postgres.tls_ca_path requires tls_server_name"
+            );
+        }
+        for (index, dest) in self.preconf_addrs.iter().enumerate() {
+            eyre::ensure!(
+                self.preconf_addrs[..index].iter().all(|other| other.addr != dest.addr),
+                "duplicate preconf_addrs entry: {}",
+                dest.addr
             );
         }
         for (index, host) in self.jito_block_engines.iter().enumerate() {

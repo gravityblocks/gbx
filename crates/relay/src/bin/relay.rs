@@ -72,15 +72,16 @@ fn main() {
     let panic_hook = panic_hook(&instance_id, webhook_url);
     spine.start(Some(panic_hook), Some(std::time::Duration::from_secs(1)), |spine| {
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
+        let (permissions_tx, permissions_rx) = rtrb::RingBuffer::new(4);
         attach_tile(
-            GathererTile::new(&instance_id, &config, &order_store.reader(), registry),
+            GathererTile::new(&config, &order_store.reader(), permissions_tx, registry),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
 
-        if let Some(engine) = config.block_engine.as_ref() {
+        if let Some(engine) = &config.block_engine {
             attach_tile(
-                GrpcTile::new(&config, order_store.reader(), engine_added_rx),
+                GrpcTile::new(&config, order_store.reader(), permissions_rx, engine_added_rx),
                 spine,
                 TileConfig::new(engine.core, Some(ThreadNiceness::High)),
             );
@@ -95,7 +96,7 @@ fn main() {
 }
 
 /// Brings configured `ClickHouse` databases up to date before telemetry writes
-/// or `BlockEngine` searcher reads start.
+/// start.
 fn sync_migrations(targets: &[ClickhouseConfig]) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {

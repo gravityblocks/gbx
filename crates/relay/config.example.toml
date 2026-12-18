@@ -30,7 +30,12 @@ shredstream_addr = "127.0.0.1:9001"
 # Optional UDP addresses that the transactions of simulated mini-blocks are
 # preconfirmed to (TXN\0 v4 datagrams), once sent to the connector, between
 # SLOT v1 datagrams that start and end each leader slot's TXN datagrams.
-# preconf_addrs = ["127.0.0.1:13000"]
+# Use the distributor's permanent lowercase ID from the Config API.
+# Each destination requires the leader's explicit grant. Changes take effect
+# on refresh, so a destination can start or stop receiving packets mid-slot.
+# preconf_addrs = [
+#     { addr = "127.0.0.1:13000", distributor_id = "north" },
+# ]
 
 # Optional Discord or Slack webhook for panic alerts.
 # webhook_url = "https://discord.com/api/webhooks/<id>/<token>"
@@ -56,6 +61,20 @@ listen_addr = "0.0.0.0:10000"
 # if it has any group or other permission. Keep it on persistent storage:
 # replacing it logs every searcher out.
 auth_key_path = "/var/relay/block-engine-auth.key"
+
+# Required with [block_engine]. Read-only access to config.relay_permissions_current
+# and config.preconf_permissions_current.
+[block_engine.postgres]
+addr = "127.0.0.1:5432"
+database = "gbx"
+user = "relay"
+password = "env:RELAY_POSTGRES_PASSWORD"
+# Set this to require verified TLS. Omit only on a trusted plaintext connection.
+# tls_server_name = "postgres.example.com"
+# Optional PEM bundle of trusted roots. Replaces the default roots and requires tls_server_name.
+# tls_ca_path = "/etc/ssl/postgres-ca.pem"
+# Permissions start empty and refresh every 5 seconds. A failed read keeps
+# the last successful snapshot until a new one arrives or the relay restarts.
 
 # Optional TLS listener serving the same BlockEngine gRPC service.
 # [block_engine.grpc_tls]
@@ -89,8 +108,7 @@ level = "info"
 max_days = 30
 
 # Use [clickhouse] for one target, or repeat [[clickhouse]] to dual-write
-# telemetry to multiple databases. When [block_engine] is enabled, registered
-# searchers are read from the first entry.
+# telemetry to multiple databases. Searcher permissions come from Postgres.
 [clickhouse]
 # The migrations create their tables in this database; create it before the first start.
 database = "relay"

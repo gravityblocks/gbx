@@ -31,6 +31,7 @@ flux = { git = "https://github.com/gattaca-com/flux.git", features = ["wincode"]
 flux-clickhouse = { git = "https://github.com/gattaca-com/flux.git", features = ["migrations"], version = "0.14.1" }
 flux-dns = { git = "https://github.com/gattaca-com/flux.git", version = "0.14.1" }
 flux-network = { git = "https://github.com/gattaca-com/flux.git", features = ["wincode"], version = "0.14.1" }
+flux-postgres = { git = "https://github.com/gattaca-com/flux.git", features = ["tls"], version = "0.14.1" }
 futures-util = "0.3.32"
 http = "1.4.2"
 include_dir = "0.7.4"
