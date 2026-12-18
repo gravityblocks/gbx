@@ -22,7 +22,7 @@ use gbx_types::{
 };
 use solana_address::Address;
 use tracing::{info, warn};
-use wincode::{SchemaRead, WriteResult, io::Writer};
+use wincode::{WriteResult, io::Writer};
 
 use crate::{
     admin::ControlMessage,
@@ -31,26 +31,18 @@ use crate::{
     config::{Config, ConnectorConfig},
     connectors::{Chain, Connectors},
     jito_receiver::JitoReceiver,
+    landability::Landability,
     market_tick::{MarketTick, MarketTicker, TickStamp},
     offers::{StoredMiniBlock, write_connector_message, write_len},
     order_store::OrderStore,
     preconf::PreconfIndexer,
-    rpc::spawn_updates,
+    rpc::{SlotBlockhash, spawn_blockhashes, spawn_leaders},
     sequencer::{Event, Pacing, Sequencer},
     spine::{RelaySpine, RelaySpineProducers},
     stats::{Lap, LoopStats},
     telemetry::{MiniBlockTelemetry, RoundTelemetry},
     tpu_receiver::{ReceiverMessage, TpuReceivers},
 };
-
-#[derive(SchemaRead)]
-struct BatchHeader {
-    slot: u64,
-    _parent_slot: u64,
-    _start_index: u32,
-    _end_index: u32,
-    last_in_slot: bool,
-}
 
 pub struct NetworkTile {
     net: Network,
@@ -112,7 +104,7 @@ impl NetworkTile {
             ticker
         }));
 
-        let rpc_rx = spawn_updates(rpc_endpoint, market_tick.is_on());
+        let leaders = spawn_leaders(rpc_endpoint.clone());
         let state = State {
             connectors: Connectors::new(
                 connector_group,
@@ -132,8 +124,10 @@ impl NetworkTile {
                     cost_pacer_intercept: config.cost_pacer_intercept,
                     market_tick_cost: market_tick.cost(),
                 },
-                rpc_rx,
+                leaders,
             ),
+            confirmations: spawn_blockhashes(rpc_endpoint),
+            landability: Landability::default(),
             order_store,
             preconf: (!config.preconf_addrs.is_empty()).then(PreconfIndexer::default),
             market_tick,
@@ -159,6 +153,8 @@ pub(crate) struct State {
     /// Validators the registry watcher added.
     added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
     pub(crate) sequencer: Sequencer,
+    confirmations: rtrb::Consumer<SlotBlockhash>,
+    pub(crate) landability: Landability,
     pub(crate) order_store: OrderStore,
     preconf: Option<PreconfIndexer>,
     market_tick: MarketTick,
@@ -194,6 +190,10 @@ impl State {
         self.builders.tick(now, &self.connectors.infos, &self.sequencer);
         lap.record(&mut self.stats.builders_tick);
 
+        // Poll the network between blocks when RPC catches up.
+        if let Ok(block) = self.confirmations.pop() {
+            self.landability.confirm(block);
+        }
         if let Some(event) = self.sequencer.tick(now) {
             self.events.push_back(event);
         }
@@ -250,6 +250,8 @@ impl State {
                     self.on_order(tx.idx, &tx.order, tx.received_at, tx.sent_at, p);
                 }
                 Some(ReceiverMessage::OracleUpdate { tx, seq }) => {
+                    // Even a landed update can supersede an older sequence
+                    // number a builder still holds for the same account.
                     self.builders.queue(&RelayToBuilder::OracleUpdate { seq, order: tx });
                 }
                 None => {}
@@ -271,7 +273,7 @@ impl State {
     ) {
         match event {
             NetworkEvent::Message { payload, .. } => {
-                if let Ok(batch) = wincode::deserialize::<BatchHeader>(payload) {
+                if let Some(batch) = self.landability.on_frame(payload) {
                     // The previous slot's last shred, or the slot's own first
                     // shred, starts it.
                     let slot = batch.slot + u64::from(batch.last_in_slot);
@@ -293,6 +295,7 @@ impl State {
             }
             NetworkEvent::Connected { .. } => info!("shredstream connected"),
             NetworkEvent::Disconnected { .. } => {
+                self.landability.disconnect();
                 warn!("shredstream disconnected");
             }
             NetworkEvent::Accepted { .. } => {}
@@ -568,7 +571,7 @@ impl State {
         // The wall clock plus what is left until `at`, or now if it has passed.
         let timestamp = Nanos::now() + Nanos::from(at.saturating_sub(Instant::now()));
         TickStamp {
-            blockhash: self.sequencer.latest_blockhash(),
+            blockhash: self.landability.latest(),
             timestamp,
             target_interval_ns: interval_ms as u64 * 1_000_000,
         }

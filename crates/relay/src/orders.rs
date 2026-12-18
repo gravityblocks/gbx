@@ -32,6 +32,14 @@ impl State {
         sent_at: Nanos,
         p: &RelaySpineProducers,
     ) {
+        let txs = match order {
+            Order::Tx { tx, .. } => std::slice::from_ref(tx),
+            Order::Bundle { bundle, .. } => bundle.txs.as_slice(),
+        };
+        if txs.iter().any(|tx| self.landability.is_dead(tx.tx_bytes)) {
+            self.stats.orders_dropped_dead += 1;
+            return;
+        }
         let identity = self.connectors.infos[idx].expected_identity;
         let stored = match order {
             Order::Tx { tx, .. } => self.order_store.insert_tx(*tx),
