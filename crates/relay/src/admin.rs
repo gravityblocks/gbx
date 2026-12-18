@@ -87,7 +87,7 @@ pub enum KickConnectorResult {
     Kicked,
     UnknownConnector,
     ConnectorDisconnected,
-    Unsafe { current_slot: u64, leader_state: &'static str },
+    Unsafe { current_slot: u64, leader_state: &'static str, leader_slot: Option<u64> },
 }
 
 impl IntoResponse for KickConnectorResult {
