@@ -537,7 +537,7 @@ mod tests {
                 round_duration: Duration::from_millis(50),
                 first_slot_round_duration: None,
                 disable_preconfs: false,
-                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
+                tpu_receiver: Some(ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() }),
             }],
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: 0 },
             rpc_updates,

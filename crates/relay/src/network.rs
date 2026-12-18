@@ -20,6 +20,7 @@ use gbx_types::{
     },
     wire::{GraphLink, NodeOrderRef, SlotNum, WireSharableBundle, WireSharableTx},
 };
+use rustc_hash::FxHashMap;
 use solana_address::Address;
 use tracing::{info, warn};
 use wincode::{SchemaRead, WriteResult, io::Writer};
@@ -28,13 +29,14 @@ use crate::{
     admin::ControlMessage,
     block_engine::{AuctionEvent, AuctionEventKind},
     builders::Builders,
-    config::{Config, ConnectorConfig},
+    config::Config,
     connectors::{Chain, Connectors},
     jito_receiver::JitoReceiver,
     market_tick::{MarketTick, MarketTicker, TickStamp},
     offers::{StoredMiniBlock, write_connector_message, write_len},
     order_store::OrderStore,
     preconf::PreconfIndexer,
+    registry::{PendingValidatorChange, RelayConfigUpdate},
     rpc::spawn_updates,
     sequencer::{Event, Pacing, Sequencer},
     spine::{RelaySpine, RelaySpineProducers},
@@ -64,7 +66,7 @@ impl NetworkTile {
         config: &Config,
         rpc_endpoint: RpcEndpoint,
         control_rx: rtrb::Consumer<ControlMessage>,
-        added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
+        config_rx: rtrb::Consumer<RelayConfigUpdate>,
         order_store: OrderStore,
     ) -> Self {
         let mut net = Network::default();
@@ -125,7 +127,10 @@ impl NetworkTile {
             builders: Builders::new(&mut net, builder_group, &config.builders),
             tpu_receiver,
             jito_receiver,
-            added_rx,
+            config_rx,
+            pending_validators: FxHashMap::default(),
+            pending_cost_pacer_intercept: None,
+            config_retry: Repeater::every(Duration::from_millis(50)),
             sequencer: Sequencer::new(
                 &config.connectors,
                 Pacing {
@@ -156,8 +161,12 @@ pub(crate) struct State {
     pub(crate) builders: Builders,
     pub(crate) tpu_receiver: Option<TpuReceivers>,
     pub(crate) jito_receiver: Option<JitoReceiver>,
-    /// Validators the registry watcher added.
-    added_rx: rtrb::Consumer<Box<[ConnectorConfig]>>,
+    /// Dynamic config updates pushed by the gatherer tile (Postgres or registry
+    /// file).
+    config_rx: rtrb::Consumer<RelayConfigUpdate>,
+    pub(crate) pending_validators: FxHashMap<usize, PendingValidatorChange>,
+    pub(crate) pending_cost_pacer_intercept: Option<f64>,
+    config_retry: Repeater,
     pub(crate) sequencer: Sequencer,
     pub(crate) order_store: OrderStore,
     preconf: Option<PreconfIndexer>,
@@ -183,10 +192,18 @@ impl State {
         self.last_loop = now;
         self.stats.loop_gap = self.stats.loop_gap.max(gap);
 
-        while let Ok(added) = self.added_rx.pop() {
-            for config in &added {
-                self.add_validator(config);
-            }
+        let mut received_config = false;
+        while let Ok(update) = self.config_rx.pop() {
+            self.apply_config_update(update);
+            received_config = true;
+        }
+        // Queued round starts still need the leader's current settings for tick
+        // stamps.
+        if (!self.pending_validators.is_empty() || self.pending_cost_pacer_intercept.is_some()) &&
+            self.events.is_empty() &&
+            (received_config || self.config_retry.fired_at(now))
+        {
+            self.apply_pending_config();
         }
         self.connectors.tick(now, &mut self.sequencer, self.tpu_receiver.as_mut());
         lap.record(&mut self.stats.connectors_tick);

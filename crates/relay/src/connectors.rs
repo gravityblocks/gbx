@@ -57,6 +57,10 @@ struct TcpCc {
 
 pub(crate) struct ConnectorInfo {
     pub(crate) expected_identity: Address,
+    /// Disabled validators keep their index (for `OrderStore` and
+    /// `BlockEngineTile`) until restart, but cannot authenticate or
+    /// connect.
+    pub(crate) enabled: bool,
     /// Encoded `RelayToBuilder::ConnectorInfoV2`; empty until a session is
     /// ready.
     pub(crate) serialized_info: Vec<u8>,
@@ -101,6 +105,14 @@ impl ConnectorInfo {
         }
         None
     }
+}
+
+// ConnectorInfoV2 ends with a fixed-width little-endian u16, even when the
+// version and blacklist vary in length. An empty buffer means no session.
+pub(crate) fn update_jito_weight(serialized_info: &mut [u8], weight: u16) -> bool {
+    let Some((_, tail)) = serialized_info.split_last_chunk_mut::<2>() else { return false };
+    *tail = weight.to_le_bytes();
+    true
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,6 +196,7 @@ impl Connectors {
         );
         self.infos.push(ConnectorInfo {
             expected_identity: c.identity,
+            enabled: true,
             serialized_info: Vec::with_capacity(1024),
             token: None,
             flow_token: None,
@@ -258,7 +271,7 @@ impl Connectors {
         };
         let step = match auth {
             PendingAuth::Hello { peer_addr } => {
-                on_client_hello(&self.identity_to_info, token, peer_addr, payload)
+                on_client_hello(&self.identity_to_info, &self.infos, token, peer_addr, payload)
             }
             PendingAuth::Proof { idx, challenge, peer_addr } => on_auth_proof(
                 token,
@@ -269,6 +282,11 @@ impl Connectors {
                 payload,
             ),
             PendingAuth::Handshake { idx, peer_addr, flow_token } => {
+                if !self.infos[idx].enabled {
+                    warn!(identity = %self.infos[idx].expected_identity, "connector disabled during login");
+                    self.disconnect(token);
+                    return None;
+                }
                 let Some(login) = on_handshake(token, self.infos[idx].expected_identity, payload)
                 else {
                     self.disconnect(token);
@@ -663,42 +681,37 @@ impl State {
         }
     }
 
-    fn deactivate(&mut self, identity: &Address) {
+    pub(crate) fn deactivate(&mut self, identity: &Address) {
         self.events.extend(self.sequencer.deactivate(identity));
         if let Some(receiver) = &mut self.tpu_receiver {
             receiver.on_deactivated(identity);
         }
     }
 
-    fn on_connector_ready(
-        &mut self,
-        idx: usize,
-        mut handshake: HandshakeV2,
-        p: &RelaySpineProducers,
-    ) {
+    fn on_connector_ready(&mut self, idx: usize, handshake: HandshakeV2, p: &RelaySpineProducers) {
         // A new session is active here only once it sends progress.
-        self.deactivate(&handshake.identity);
-        handshake.jito_tip_weight_bps =
-            self.sequencer.set_jito_weight(&handshake.identity, handshake.jito_tip_weight_bps);
+        let identity = handshake.identity;
+        self.deactivate(&identity);
+        let jito_tip_weight_bps =
+            self.sequencer.set_jito_weight(&identity, handshake.jito_tip_weight_bps);
         p.produce(ConnectorHandshakeTelemetry {
             timestamp: Nanos::now(),
-            connector: handshake.identity,
+            connector: identity,
             conn_version: ArrayStr::from_str_truncate(&handshake.conn_version),
             num_threads: handshake.num_threads,
             filter_ofac: handshake.filter_ofac,
             blacklisted_accounts: handshake.blacklisted_accounts.len() as u32,
-            jito_tip_weight_bps: handshake.jito_tip_weight_bps,
+            jito_tip_weight_bps,
         });
-        let identity = handshake.identity;
-        let info = &mut self.connectors.infos[idx];
-        info.serialized_info.clear();
-        wincode::serialize_into(&mut info.serialized_info, &RelayToBuilder::ConnectorInfoV2 {
+        let info = &mut self.connectors.infos[idx].serialized_info;
+        info.clear();
+        wincode::serialize_into(info, &RelayToBuilder::ConnectorInfoV2 {
             identity,
             conn_version: handshake.conn_version,
             num_threads: handshake.num_threads,
             filter_ofac: handshake.filter_ofac,
             blacklisted_accounts: handshake.blacklisted_accounts,
-            jito_tip_weight_bps: handshake.jito_tip_weight_bps,
+            jito_tip_weight_bps,
         })
         .unwrap();
         info!(%identity, "connector session ready");
@@ -812,6 +825,7 @@ impl State {
 
 fn on_client_hello(
     identity_to_info: &FxHashMap<Address, usize>,
+    infos: &[ConnectorInfo],
     token: Token,
     peer_addr: SocketAddr,
     payload: &[u8],
@@ -823,7 +837,8 @@ fn on_client_hello(
             return Err(RejectReason::InvalidHello);
         }
     };
-    let Some(&idx) = identity_to_info.get(&hello.identity) else {
+    let Some(&idx) = identity_to_info.get(&hello.identity).filter(|&&idx| infos[idx].enabled)
+    else {
         let reason = RejectReason::UnknownIdentity;
         warn!(%peer_addr, identity = %hello.identity, ?reason, "connector client hello rejected");
         return Err(reason);
@@ -903,4 +918,29 @@ fn on_handshake(token: Token, identity: Address, payload: &[u8]) -> Option<Sessi
         return None;
     }
     Some(SessionLogin::Handshake(handshake))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patched_jito_weight_matches_serialization() {
+        let identity = Address::new_unique();
+        let encode = |jito_tip_weight_bps| {
+            wincode::serialize(&RelayToBuilder::ConnectorInfoV2 {
+                identity,
+                conn_version: "1.2.3".into(),
+                num_threads: 4,
+                filter_ofac: true,
+                blacklisted_accounts: vec![[1; 32], [2; 32]],
+                jito_tip_weight_bps,
+            })
+            .unwrap()
+        };
+        let mut bytes = encode(10_000);
+        assert!(update_jito_weight(&mut bytes, 0x1234));
+        assert_eq!(bytes, encode(0x1234));
+        assert!(!update_jito_weight(&mut [], 0));
+    }
 }

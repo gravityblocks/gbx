@@ -41,7 +41,8 @@ pub struct ConnectorConfig {
     // TODO: a mode that keeps the port and attribution but sends the
     // connector no TPU address, for validators that advertise their own TPU
     // in front of a receiver.
-    pub tpu_receiver: ValidatorTpuReceiver,
+    #[serde(default)]
+    pub tpu_receiver: Option<ValidatorTpuReceiver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -108,60 +109,86 @@ impl Registry {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        for (index, receiver) in self.tpu_receivers.iter().enumerate() {
-            anyhow::ensure!(
-                self.tpu_receivers[..index]
-                    .iter()
-                    .all(|other| other.id != receiver.id && other.addr != receiver.addr),
-                "TPU receiver {}: duplicate id or addr",
-                receiver.id
-            );
-        }
+        validate_tpu_receivers(&self.tpu_receivers)?;
         for (index, validator) in self.validators.iter().enumerate() {
             let identity = validator.identity;
             anyhow::ensure!(
                 self.validators[..index].iter().all(|other| other.identity != identity),
                 "duplicate validator: {identity}"
             );
-            anyhow::ensure!(
-                (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION))
-                    .contains(&validator.round_duration),
-                "validator {identity}: round_duration_ms must be between 10 and {} inclusive",
-                MAX_ROUND_DURATION.as_millis(),
-            );
-            anyhow::ensure!(
-                validator.first_slot_round_duration.is_none_or(|duration| {
-                    (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION))
-                        .contains(&duration)
-                }),
-                "validator {identity}: first_slot_round_duration_ms must be between 10 and {} \
-                 inclusive",
-                MAX_ROUND_DURATION.as_millis(),
-            );
-            anyhow::ensure!(
-                validator.jito_tip_weight_bps.is_none_or(|weight| weight <= 10_000),
-                "validator {identity}: jito_tip_weight_bps exceeds 10000"
-            );
-            let tpu = &validator.tpu_receiver;
-            let port_index = tpu.port_index;
-            anyhow::ensure!(
-                port_index < MAX_TPU_RECEIVER_PORTS,
-                "validator {identity}: port_index must be under {MAX_TPU_RECEIVER_PORTS}"
-            );
-            anyhow::ensure!(
-                self.validators[..index]
-                    .iter()
-                    .all(|other| other.tpu_receiver.port_index != port_index),
-                "validator {identity}: port_index {port_index} is taken"
-            );
-            anyhow::ensure!(
-                self.tpu_receivers.iter().any(|receiver| receiver.id == tpu.home),
-                "validator {identity}: unknown TPU receiver {}",
-                tpu.home
-            );
+            validate_connector(validator, &self.tpu_receivers)?;
+            if let Some(tpu) = &validator.tpu_receiver {
+                let port_index = tpu.port_index;
+                anyhow::ensure!(
+                    self.validators[..index].iter().all(|other| {
+                        other.tpu_receiver.as_ref().is_none_or(|o| o.port_index != port_index)
+                    }),
+                    "validator {identity}: port_index {port_index} is taken"
+                );
+            }
         }
         Ok(())
     }
+}
+
+/// Validates that TPU receiver IDs and socket addresses are unique.
+pub fn validate_tpu_receivers(tpu_receivers: &[TpuReceiverConfig]) -> anyhow::Result<()> {
+    for (index, receiver) in tpu_receivers.iter().enumerate() {
+        anyhow::ensure!(
+            tpu_receivers[..index]
+                .iter()
+                .all(|other| other.id != receiver.id && other.addr != receiver.addr),
+            "TPU receiver {}: duplicate id or addr",
+            receiver.id
+        );
+    }
+    Ok(())
+}
+
+/// Validates one connector's settings and optional TPU receiver binding against
+/// `tpu_receivers`.
+pub fn validate_connector(
+    validator: &ConnectorConfig,
+    tpu_receivers: &[TpuReceiverConfig],
+) -> anyhow::Result<()> {
+    let identity = validator.identity;
+    anyhow::ensure!(
+        (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION))
+            .contains(&validator.round_duration),
+        "validator {identity}: round_duration_ms must be between 10 and {} inclusive",
+        MAX_ROUND_DURATION.as_millis(),
+    );
+    anyhow::ensure!(
+        validator.first_slot_round_duration.is_none_or(|duration| {
+            (Duration::from_millis(10)..=Duration::from(MAX_ROUND_DURATION)).contains(&duration)
+        }),
+        "validator {identity}: first_slot_round_duration_ms must be between 10 and {} inclusive",
+        MAX_ROUND_DURATION.as_millis(),
+    );
+    anyhow::ensure!(
+        validator.jito_tip_weight_bps.is_none_or(|weight| weight <= 10_000),
+        "validator {identity}: jito_tip_weight_bps exceeds 10000"
+    );
+    if let Some(tpu) = &validator.tpu_receiver {
+        anyhow::ensure!(
+            tpu.port_index < MAX_TPU_RECEIVER_PORTS,
+            "validator {identity}: port_index must be under {MAX_TPU_RECEIVER_PORTS}"
+        );
+        anyhow::ensure!(
+            tpu_receivers.iter().any(|receiver| receiver.id == tpu.home),
+            "validator {identity}: unknown TPU receiver {}",
+            tpu.home
+        );
+    }
+    Ok(())
+}
+
+/// Only additions allocate new connector indices. Updates keep the existing
+/// identity and port binding.
+#[derive(Debug)]
+pub struct RegistryChanges {
+    pub added: Box<[ConnectorConfig]>,
+    pub updated: Vec<ConnectorConfig>,
 }
 
 /// Finds the validators added to a registry file. Poll it from a background
@@ -196,12 +223,19 @@ impl RegistryWatch {
         }
     }
 
-    /// Every 5 s, the validators a changed file adds to the registry in
-    /// force.
-    ///
-    /// Other changes are logged and apply at restart. A file that does not
-    /// parse is logged and ignored.
+    /// TPU receivers only need new port bindings.
     pub fn poll(&mut self, now: Instant) -> Option<Box<[ConnectorConfig]>> {
+        let changes = self.poll_changes(now)?;
+        (!changes.added.is_empty()).then_some(changes.added)
+    }
+
+    pub fn validators(&self) -> &[ConnectorConfig] {
+        &self.validators
+    }
+
+    /// Poll every 5 s. A malformed file leaves the last valid settings in
+    /// force.
+    pub fn poll_changes(&mut self, now: Instant) -> Option<RegistryChanges> {
         if !self.check.fired_at(now) {
             return None;
         }
@@ -233,31 +267,53 @@ impl RegistryWatch {
                 return None;
             }
         };
-        for old in &self.validators {
-            match registry.validators.iter().find(|v| v.identity == old.identity) {
-                None => {
-                    info!(identity = %old.identity, "registry: validator removed; applies at restart");
-                }
-                Some(new) if new != old => {
-                    info!(identity = %old.identity, "registry: validator changed; applies at restart");
-                }
-                Some(_) => {}
-            }
-        }
+        self.apply(registry)
+    }
+
+    fn apply(&mut self, registry: Registry) -> Option<RegistryChanges> {
         if registry.tpu_receivers != self.tpu_receivers {
             info!("registry: TPU receivers changed; applies at restart");
         }
-        let in_force = &self.validators;
-        let added: Box<[ConnectorConfig]> = registry
-            .validators
-            .into_iter()
-            .filter(|v| in_force.iter().all(|old| old.identity != v.identity))
-            .collect();
-        for validator in &added {
-            info!(identity = %validator.identity, "registry: validator added");
+        for old in &self.validators {
+            if !registry.validators.iter().any(|v| v.identity == old.identity) {
+                info!(identity = %old.identity, "registry: validator removed; applies at restart");
+            }
+        }
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        for new in registry.validators {
+            let identity = new.identity;
+            if let Some(tpu) = &new.tpu_receiver &&
+                !self.tpu_receivers.iter().any(|r| r.id == tpu.home)
+            {
+                info!(%identity, "registry: new TPU receiver required; applies at restart");
+                continue;
+            }
+            if let Some(old) = self.validators.iter_mut().find(|v| v.identity == identity) {
+                let old_port = old.tpu_receiver.as_ref().map(|t| t.port_index);
+                let new_port = new.tpu_receiver.as_ref().map(|t| t.port_index);
+                if old_port != new_port {
+                    info!(%identity, "registry: validator port changed; applies at restart");
+                } else if *old != new {
+                    info!(%identity, "registry: validator settings updated");
+                    old.clone_from(&new);
+                    updated.push(new);
+                }
+            } else if let Some(tpu) = &new.tpu_receiver &&
+                self.validators.iter().any(|v| {
+                    v.tpu_receiver.as_ref().is_some_and(|t| t.port_index == tpu.port_index)
+                })
+            {
+                // A removed validator still owns its port until restart.
+                warn!(%identity, "registry: port still in use; applies at restart");
+            } else {
+                info!(%identity, "registry: validator added");
+                added.push(new);
+            }
         }
         self.validators.extend_from_slice(&added);
-        (!added.is_empty()).then_some(added)
+        (!added.is_empty() || !updated.is_empty())
+            .then(|| RegistryChanges { added: added.into_boxed_slice(), updated })
     }
 }
 
