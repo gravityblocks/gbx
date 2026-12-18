@@ -1,6 +1,6 @@
 use flux::timing::{Duration, Instant};
 use flux_network::{NetworkCore, NetworkEvent, Token};
-use flux_postgres::{Output, Postgres, SslMode};
+use flux_postgres::{Error, Output, Postgres};
 use rustc_hash::{FxHashMap, FxHashSet};
 use solana_address::Address;
 use tracing::warn;
@@ -35,7 +35,7 @@ pub(crate) struct RegisteredSearcher {
     pub(crate) bundles: Vec<Address>,
 }
 
-fn parse<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
+pub(crate) fn parse<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
@@ -88,39 +88,30 @@ fn decode(output: &Output, distributors: &[DistributorId]) -> Option<PermissionS
     Some(permissions)
 }
 
-pub(crate) struct PermissionReader {
+/// Periodically runs one read-only Postgres query on the gatherer's network
+/// loop, reconnecting if an in-flight read stalls past `QUERY_TIMEOUT_SECS`.
+pub(crate) struct PostgresPoller {
     client: Postgres,
-    distributors: Vec<DistributorId>,
-    tx: rtrb::Producer<PermissionSnapshot>,
+    query: String,
+    label: &'static str,
     connected: Option<(Token, Instant)>,
     pending: Option<Instant>,
     next_read: Instant,
     next_warning: Instant,
 }
 
-impl PermissionReader {
+impl PostgresPoller {
     pub(crate) fn new(
         net: &mut NetworkCore,
         config: &PostgresConfig,
-        addrs: &[PreconfDestination],
-        tx: rtrb::Producer<PermissionSnapshot>,
+        query: String,
+        label: &'static str,
     ) -> Self {
-        let mut client = Postgres::new(config.addr)
-            .with_credentials(&config.user, config.password.as_ref().map_or("", |p| p.expose()))
-            .with_database(&config.database)
-            .with_parameter("statement_timeout", &format!("{QUERY_TIMEOUT_SECS}s"));
-        if let Some(name) = &config.tls_server_name {
-            client = client.with_ssl_mode(SslMode::Require).with_server_name(name);
-            if let Some(tls) = config.load_tls_config() {
-                client = client.with_tls_config(tls);
-            }
-        }
-        client.connect(net);
         let now = Instant::now();
         Self {
-            client,
-            distributors: addrs.iter().map(|d| d.distributor_id).collect(),
-            tx,
+            client: config.connect(net, QUERY_TIMEOUT_SECS),
+            query,
+            label,
             connected: None,
             pending: None,
             next_read: now,
@@ -140,44 +131,85 @@ impl PermissionReader {
         true
     }
 
-    pub(crate) fn drive(&mut self, net: &mut NetworkCore) {
-        let now = Instant::now();
-        if now >= self.next_warning {
-            warn!("BlockEngine permissions have not refreshed in the last minute");
-            self.next_warning = now + Duration::from_mins(1);
-        }
-        if let Some((token, connected)) = self.connected {
-            if let Some(started) = self.pending {
-                // Queued requests survive reconnects. Allow a fresh handshake
-                // before timing out a stalled socket.
-                if now.elapsed_since(started.max(connected)) >=
-                    Duration::from_secs(QUERY_TIMEOUT_SECS)
-                {
-                    warn!("BlockEngine permission read timed out");
-                    net.disconnect(token);
-                }
-            } else if now >= self.next_read && !self.tx.is_full() {
-                self.next_read = now + Duration::from_secs(REFRESH_SECS);
-                if self.client.query(QUERY).is_some() {
-                    self.pending = Some(now);
-                } else {
-                    warn!("BlockEngine permission query queue full");
-                }
+    pub(crate) fn drive(
+        &mut self,
+        net: &mut NetworkCore,
+        now: Instant,
+        can_query: bool,
+        mut on_output: impl FnMut(Output) -> bool,
+    ) {
+        let label = self.label;
+        if self.connected.is_some() && self.pending.is_none() && now >= self.next_read && can_query
+        {
+            self.next_read = now + Duration::from_secs(REFRESH_SECS);
+            if self.client.query(&self.query).is_some() {
+                self.pending = Some(now);
+            } else {
+                warn!("{label} query queue full");
             }
         }
         self.client.drive(net, |_, result| {
             self.pending = None;
-            let Ok(output) = result else {
-                warn!("BlockEngine permission read failed");
-                return;
-            };
+            match result {
+                Ok(output) => {
+                    if on_output(output) {
+                        self.next_warning = now + Duration::from_mins(1);
+                    }
+                }
+                Err(Error::Server { code, .. }) => warn!(sqlstate = %code, "{label} read failed"),
+                Err(Error::UnsupportedAuth(_)) => {
+                    warn!("{label} read failed: unsupported authentication");
+                }
+                Err(err) => warn!(?err, "{label} read failed"),
+            }
+        });
+        // Drain completed reads first. Queued requests survive reconnects, so
+        // allow a fresh handshake before timing out a stalled socket.
+        if let (Some((token, connected)), Some(started)) = (self.connected, self.pending) &&
+            now.elapsed_since(started.max(connected)) >= Duration::from_secs(QUERY_TIMEOUT_SECS)
+        {
+            warn!("{label} read timed out");
+            net.disconnect(token);
+        }
+        if now >= self.next_warning {
+            warn!("{label} have not refreshed in the last minute");
+            self.next_warning = now + Duration::from_mins(1);
+        }
+    }
+}
+
+pub(crate) struct PermissionReader {
+    poller: PostgresPoller,
+    distributors: Vec<DistributorId>,
+    tx: rtrb::Producer<PermissionSnapshot>,
+}
+
+impl PermissionReader {
+    pub(crate) fn new(
+        net: &mut NetworkCore,
+        config: &PostgresConfig,
+        addrs: &[PreconfDestination],
+        tx: rtrb::Producer<PermissionSnapshot>,
+    ) -> Self {
+        Self {
+            poller: PostgresPoller::new(net, config, QUERY.to_owned(), "BlockEngine permissions"),
+            distributors: addrs.iter().map(|d| d.distributor_id).collect(),
+            tx,
+        }
+    }
+
+    pub(crate) fn on_event(&mut self, event: &NetworkEvent<'_>) -> bool {
+        self.poller.on_event(event)
+    }
+
+    pub(crate) fn drive(&mut self, net: &mut NetworkCore, now: Instant) {
+        let can_query = !self.tx.is_full();
+        self.poller.drive(net, now, can_query, |output| {
             let Some(snapshot) = decode(&output, &self.distributors) else {
                 warn!("invalid BlockEngine permission snapshot");
-                return;
+                return false;
             };
-            if self.tx.push(snapshot).is_ok() {
-                self.next_warning = now + Duration::from_mins(1);
-            }
+            self.tx.push(snapshot).is_ok()
         });
     }
 }

@@ -102,10 +102,16 @@ struct TailingRound {
     round_cost_budget: u64,
 }
 
+/// Sentinel for no configured `jito_tip_weight_bps` override (valid values
+/// are `0..=10_000`); keeps `Leader` within one 64-byte cache line.
+const NO_JITO_WEIGHT_OVERRIDE: u16 = u16::MAX;
+
 struct Leader {
     round_duration: Duration,
     first_slot_round_duration: Duration,
-    jito_tip_weight_bps_override: Option<u16>,
+    jito_tip_weight_bps_override: u16,
+    /// Unmodified weight last reported by the connector's handshake.
+    raw_jito_tip_weight_bps: u16,
     jito_tip_weight_bps: u16,
     /// It sends progress here, so we sequence its slots.
     connected: bool,
@@ -116,6 +122,14 @@ struct Leader {
 }
 
 impl Leader {
+    const fn effective_jito_weight(&self, handshake_bps: u16) -> u16 {
+        let raw = if self.jito_tip_weight_bps_override == NO_JITO_WEIGHT_OVERRIDE {
+            handshake_bps
+        } else {
+            self.jito_tip_weight_bps_override
+        };
+        net_jito_weight(raw)
+    }
     fn round_duration(&self, slot: u64) -> Duration {
         if slot.is_multiple_of(LEADER_WINDOW_SLOTS) {
             self.first_slot_round_duration
@@ -165,8 +179,9 @@ pub(crate) enum Event {
 /// commission applies, so the fees scale the weight rather than offset it.
 const JITO_FEE_BPS: u16 = 600;
 
-fn net_jito_weight(bps: u16) -> u16 {
-    (u32::from(bps.min(10_000)) * u32::from(10_000 - JITO_FEE_BPS) / 10_000) as u16
+const fn net_jito_weight(bps: u16) -> u16 {
+    let clamped = if bps > 10_000 { 10_000 } else { bps };
+    (clamped as u32 * (10_000 - JITO_FEE_BPS) as u32 / 10_000) as u16
 }
 
 const LEADER_WINDOW_SLOTS: u64 = 4;
@@ -216,12 +231,43 @@ impl Sequencer {
         self.leaders.insert(c.identity, Leader {
             round_duration: c.round_duration,
             first_slot_round_duration: c.first_slot_round_duration.unwrap_or(c.round_duration),
-            jito_tip_weight_bps_override: c.jito_tip_weight_bps,
+            jito_tip_weight_bps_override: c.jito_tip_weight_bps.unwrap_or(NO_JITO_WEIGHT_OVERRIDE),
+            raw_jito_tip_weight_bps: 10_000,
             jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
             connected: false,
             slot_end: None,
             srtt: None,
         });
+    }
+
+    /// Updates an existing leader's settings, or re-inserts a previously
+    /// disabled leader. Returns the new effective Jito tip weight if it
+    /// changed.
+    pub(crate) fn upsert(&mut self, c: &ConnectorConfig) -> Option<u16> {
+        let Some(leader) = self.leaders.get_mut(&c.identity) else {
+            self.add(c);
+            return None;
+        };
+        leader.round_duration = c.round_duration;
+        leader.first_slot_round_duration = c.first_slot_round_duration.unwrap_or(c.round_duration);
+        leader.jito_tip_weight_bps_override =
+            c.jito_tip_weight_bps.unwrap_or(NO_JITO_WEIGHT_OVERRIDE);
+        let next_weight = leader.effective_jito_weight(leader.raw_jito_tip_weight_bps);
+        if next_weight != leader.jito_tip_weight_bps {
+            leader.jito_tip_weight_bps = next_weight;
+            return Some(next_weight);
+        }
+        None
+    }
+
+    /// Excludes a disabled validator from `our_leader` and offer checks while
+    /// connectors retain its append-only index.
+    pub(crate) fn remove(&mut self, identity: &Address) {
+        self.leaders.remove(identity);
+    }
+
+    pub(crate) fn set_cost_pacer_intercept(&mut self, intercept: f64) {
+        self.pacing.cost_pacer_intercept = intercept;
     }
 
     pub(crate) fn round_duration(&self, identity: &Address, slot: u64) -> Duration {
@@ -236,8 +282,8 @@ impl Sequencer {
     /// overrides it. The weight in effect.
     pub(crate) fn set_jito_weight(&mut self, identity: &Address, bps: u16) -> u16 {
         let leader = self.leaders.get_mut(identity).expect("connector identities lead");
-        leader.jito_tip_weight_bps =
-            net_jito_weight(leader.jito_tip_weight_bps_override.unwrap_or(bps));
+        leader.raw_jito_tip_weight_bps = bps;
+        leader.jito_tip_weight_bps = leader.effective_jito_weight(bps);
         leader.jito_tip_weight_bps
     }
 
@@ -248,6 +294,10 @@ impl Sequencer {
     /// Neither leading nor about to.
     pub(crate) const fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle { is_warmup: false })
+    }
+
+    pub(crate) const fn is_between_slots(&self) -> bool {
+        matches!(self.state, State::Idle { .. })
     }
 
     pub(crate) const fn current_slot(&self) -> u64 {
@@ -269,9 +319,11 @@ impl Sequencer {
         if self.leader_here(slot) == Some(*identity) {
             return Some("leading");
         }
-        (1..=WARMUP_SLOTS)
-            .any(|k| self.slot_tracker.leader_at(slot + k) == Some(*identity))
-            .then_some("warmup")
+        (1..=WARMUP_SLOTS).any(|k| self.our_leader(slot + k) == Some(*identity)).then_some("warmup")
+    }
+
+    pub(crate) fn has_validator(&self, identity: &Address) -> bool {
+        self.leaders.contains_key(identity)
     }
 
     pub(crate) fn is_connected(&self, identity: &Address) -> bool {
@@ -294,14 +346,14 @@ impl Sequencer {
 
     /// `slot`'s leader, if it is one of ours, on this relay or another.
     fn our_leader(&self, slot: u64) -> Option<Address> {
-        self.slot_tracker.leader_at(slot).filter(|leader| self.leaders.contains_key(leader))
+        self.slot_tracker.leader_at(slot).filter(|leader| self.has_validator(leader))
     }
 
     /// `identity`'s session here ended or was replaced: until the new one
     /// sends progress, it is active on another relay, if any. Ends its
     /// leadership here, if it was in one.
     pub(crate) fn deactivate(&mut self, identity: &Address) -> Option<Event> {
-        let leader = self.leaders.get_mut(identity).expect("connector identities lead");
+        let leader = self.leaders.get_mut(identity)?;
         leader.connected = false;
         leader.srtt = None;
         let slot = match &self.state {
@@ -781,7 +833,7 @@ mod tests {
                 round_duration: Duration::from_millis(round_ms),
                 first_slot_round_duration: None,
                 disable_preconfs: false,
-                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
+                tpu_receiver: Some(ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() }),
             }],
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: round_charge },
             rtrb::RingBuffer::new(1).1,
@@ -825,6 +877,19 @@ mod tests {
             Event::StartRound { budget, .. } => budget.cost_budget,
             _ => panic!("not a round start"),
         }
+    }
+
+    #[test]
+    fn warmup_allows_pacing_updates_and_excludes_removed_leaders() {
+        let leader = Address::new_unique();
+        let mut seq = sequencer(leader, 40, 0, 10);
+        seq.state = seq.idle(seq.current_slot());
+        assert!(!seq.is_idle());
+        assert!(seq.is_between_slots());
+        seq.deactivate(&leader);
+        assert_eq!(seq.leader_state(&leader), Some("warmup"));
+        seq.remove(&leader);
+        assert_eq!(seq.leader_state(&leader), None);
     }
 
     #[test]

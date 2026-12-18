@@ -21,6 +21,7 @@ mod orders;
 mod permissions;
 mod preconf;
 pub mod registry;
+mod relay_config;
 pub(crate) mod rpc;
 mod sequencer;
 mod slot_tracker;

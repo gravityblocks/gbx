@@ -40,11 +40,18 @@ shredstream_addr = "127.0.0.1:9001"
 # Optional Discord or Slack webhook for panic alerts.
 # webhook_url = "https://discord.com/api/webhooks/<id>/<token>"
 
-# The validator registry. The relay checks it every 5 s: a validator a valid
-# new version adds joins at once, and other changes apply at restart. An
-# invalid version is logged and ignored, but fails the next start. Checks
-# against the rest of this file, such as builders' auction lists, run only at
-# start.
+# Dynamic validator & settings source: set either `validators_path` (file mode)
+# OR `region` (Postgres mode reading `config.region_settings_current`,
+# `config.relay_settings_current`, and `config.relay_validators_current`).
+# In Postgres mode, define static `[[tpu_receivers]]` here. The cache defaults
+# to `config.cache.json` next to this file.
+# region = "eu-central"
+# cache_path = "config.cache.json"
+# [[tpu_receivers]]
+# id = "tpu-1"
+# addr = "192.0.2.10:12001"
+#
+# File-based validator registry (local dev / offline mode).
 validators_path = "validators.example.toml"
 
 # Optional: Jito block engines this relay subscribes to as each validator while
@@ -62,8 +69,11 @@ listen_addr = "0.0.0.0:10000"
 # replacing it logs every searcher out.
 auth_key_path = "/var/relay/block-engine-auth.key"
 
-# Required with [block_engine]. Read-only access to config.relay_permissions_current
-# and config.preconf_permissions_current.
+# With [block_engine] or `region`, configure [postgres] or [block_engine.postgres].
+# A single section supplies both readers. If both sections are present,
+# dynamic relay config uses [postgres] and permissions use [block_engine.postgres].
+# Grant read access to the relay config views above for dynamic config and to
+# config.relay_permissions_current and config.preconf_permissions_current for permissions.
 [block_engine.postgres]
 addr = "127.0.0.1:5432"
 database = "gbx"
@@ -95,7 +105,7 @@ builder_id = "BUILDER_1"
 [[builders]]
 addr = "192.0.2.2:13001"
 builder_id = "BUILDER_2"
-auction = { validators = ["11111111111111111111111111111111"] }
+auction = { validators = ["So11111111111111111111111111111111111111112"] }
 
 [logging.stdout]
 enable_ansi = true

@@ -13,7 +13,6 @@ use gbx_relay::{
     metrics,
     network::NetworkTile,
     order_store::{ORDER_STORE_CAPACITY, OrderStore},
-    registry::RegistryFeed,
     spine::RelaySpine,
 };
 use tracing::{info, warn};
@@ -35,6 +34,7 @@ fn main() {
     let instance_id = config.instance_id.clone();
 
     let _guard = init_tracing_log("relay", &config.logging, RelaySpine::app_name(), &[]);
+    config.load_cache();
 
     info!(
         %instance_id,
@@ -51,10 +51,9 @@ fn main() {
     }
 
     let (control_tx, control_rx) = rtrb::RingBuffer::new(64);
-    let (added_tx, added_rx) = rtrb::RingBuffer::new(4);
+    let (config_tx, config_rx) = rtrb::RingBuffer::new(4);
     let (engine_added_tx, engine_added_rx) = rtrb::RingBuffer::new(4);
     let engine_added_tx = config.block_engine.is_some().then_some(engine_added_tx);
-    let registry = RegistryFeed::new(&config, added_tx, engine_added_tx);
     if config.clickhouse.is_empty() {
         warn!("clickhouse write disabled; telemetry will be lost");
     } else {
@@ -74,7 +73,13 @@ fn main() {
         let order_store = OrderStore::new(ORDER_STORE_CAPACITY);
         let (permissions_tx, permissions_rx) = rtrb::RingBuffer::new(4);
         attach_tile(
-            GathererTile::new(&config, &order_store.reader(), permissions_tx, registry),
+            GathererTile::new(
+                &config,
+                &order_store.reader(),
+                permissions_tx,
+                config_tx,
+                engine_added_tx,
+            ),
             spine,
             TileConfig::background(Some(config.data_gatherer_core), Some(Duration::from_millis(8))),
         );
@@ -88,7 +93,7 @@ fn main() {
         }
 
         attach_tile(
-            NetworkTile::new(&config, rpc_endpoint, control_rx, added_rx, order_store),
+            NetworkTile::new(&config, rpc_endpoint, control_rx, config_rx, order_store),
             spine,
             TileConfig::new(config.network_core, Some(ThreadNiceness::High)),
         );

@@ -28,6 +28,18 @@ use solana_address::Address;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     pub instance_id: String,
+    /// When set, read dynamic relay settings and regional validators from
+    /// Postgres.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Shared Postgres connection for dynamic relay config (falls back to
+    /// `[block_engine.postgres]`).
+    #[serde(default)]
+    pub(crate) postgres: Option<PostgresConfig>,
+    /// Local cache for Postgres-backed dynamic config; defaults to
+    /// `config.cache.json` next to `config.toml`.
+    #[serde(default)]
+    pub(crate) cache_path: Option<PathBuf>,
     pub network_core: usize,
     pub data_gatherer_core: usize,
     pub connector_listen_addr: SocketAddr,
@@ -49,15 +61,23 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default, deserialize_with = "deserialize_clickhouse")]
     pub clickhouse: Vec<ClickhouseConfig>,
-    /// Resolved against the config file's directory on load.
-    pub(crate) validators_path: PathBuf,
+    /// File-based validator registry, resolved against the config file's
+    /// directory on load.
+    #[serde(default)]
+    pub(crate) validators_path: Option<PathBuf>,
     #[serde(skip_deserializing)]
     pub connectors: Vec<ConnectorConfig>,
-    #[serde(skip_deserializing)]
+    #[serde(default)]
     pub(crate) tpu_receivers: Vec<TpuReceiverConfig>,
     /// Share of `max_block_cost` the first round of a slot gets on top of
     /// the even split; see `Pacing::round_cost_budget`.
     pub(crate) cost_pacer_intercept: f64,
+    /// Static `cost_pacer_intercept` from TOML before any local cache overlay.
+    #[serde(skip)]
+    pub(crate) static_cost_pacer_intercept: f64,
+    /// Dynamic `cost_pacer_intercept` override loaded from the local cache.
+    #[serde(skip)]
+    pub(crate) cached_cost_pacer_intercept: Option<f64>,
     pub builders: Vec<BuilderConfig>,
     #[serde(default)]
     pub(crate) market_tick: Option<MarketTickConfig>,
@@ -147,15 +167,64 @@ impl ClickhouseConfig {
 impl Config {
     pub fn load(path: &str) -> Self {
         let mut config: Self = load_config(path);
-        config.validators_path = Path::new(path).with_file_name(&config.validators_path);
-        (config.tpu_receivers, config.connectors) =
-            Registry::load(&config.validators_path).into_parts();
+        config.static_cost_pacer_intercept = config.cost_pacer_intercept;
+        let base = Path::new(path);
+        match (&mut config.validators_path, &config.region) {
+            (None, None) => panic!("invalid config at {path}: set validators_path or region"),
+            (Some(_), Some(_)) => panic!(
+                "invalid config at {path}: validators_path and region are mutually exclusive"
+            ),
+            (Some(validators_path), None) => {
+                assert!(
+                    config.tpu_receivers.is_empty(),
+                    "invalid config at {path}: define tpu_receivers in the validator registry when using validators_path"
+                );
+                assert!(
+                    config.cache_path.is_none(),
+                    "invalid config at {path}: cache_path requires region"
+                );
+                *validators_path = base.with_file_name(&*validators_path);
+                (config.tpu_receivers, config.connectors) =
+                    Registry::load(validators_path).into_parts();
+            }
+            (None, Some(_)) => {
+                config.cache_path = Some(base.with_file_name(
+                    config.cache_path.as_deref().unwrap_or_else(|| Path::new("config.cache.json")),
+                ));
+            }
+        }
         config
+    }
+
+    pub fn load_cache(&mut self) {
+        if let (Some(path), Some(region)) = (&self.cache_path, &self.region) &&
+            let Some(cached) = crate::relay_config::load_cache(
+                path,
+                &self.instance_id,
+                region,
+                &self.tpu_receivers,
+            )
+        {
+            self.cached_cost_pacer_intercept = cached.cost_pacer_intercept;
+            self.cost_pacer_intercept =
+                cached.cost_pacer_intercept.unwrap_or(self.static_cost_pacer_intercept);
+            self.connectors = cached.validators;
+        }
     }
 
     pub(crate) fn registry(&self) -> Registry {
         Registry::new(self.tpu_receivers.clone(), self.connectors.clone())
             .expect("validated at load")
+    }
+
+    pub(crate) fn block_engine_postgres(&self) -> Option<&PostgresConfig> {
+        self.block_engine.as_ref().and_then(|e| e.postgres.as_ref()).or(self.postgres.as_ref())
+    }
+
+    pub(crate) fn relay_postgres(&self) -> Option<&PostgresConfig> {
+        self.postgres
+            .as_ref()
+            .or_else(|| self.block_engine.as_ref().and_then(|e| e.postgres.as_ref()))
     }
 
     pub fn take_rpc_endpoint(&mut self) -> eyre::Result<RpcEndpoint> {
@@ -190,7 +259,9 @@ fn default_admin_listen_ip() -> IpAddr {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BlockEngineConfig {
-    pub(crate) postgres: PostgresConfig,
+    /// Optional override; defaults to top-level `[postgres]` when set.
+    #[serde(default)]
+    pub(crate) postgres: Option<PostgresConfig>,
     /// Core the block engine tile is pinned to.
     pub core: usize,
     /// Plaintext gRPC address for the `searcher.SearcherService` API.
@@ -219,6 +290,33 @@ pub(crate) struct PostgresConfig {
 }
 
 impl PostgresConfig {
+    pub(crate) fn validate(&self, label: &str) -> eyre::Result<()> {
+        eyre::ensure!(
+            self.tls_ca_path.is_none() || self.tls_server_name.is_some(),
+            "{label}.tls_ca_path requires tls_server_name"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn connect(
+        &self,
+        net: &mut flux_network::NetworkCore,
+        timeout_secs: u64,
+    ) -> flux_postgres::Postgres {
+        let mut client = flux_postgres::Postgres::new(self.addr)
+            .with_credentials(&self.user, self.password.as_ref().map_or("", |p| p.expose()))
+            .with_database(&self.database)
+            .with_parameter("statement_timeout", &format!("{timeout_secs}s"));
+        if let Some(name) = &self.tls_server_name {
+            client = client.with_ssl_mode(flux_postgres::SslMode::Require).with_server_name(name);
+            if let Some(tls) = self.load_tls_config() {
+                client = client.with_tls_config(tls);
+            }
+        }
+        client.connect(net);
+        client
+    }
+
     pub(crate) fn load_tls_config(&self) -> Option<Arc<ClientConfig>> {
         let path = self.tls_ca_path.as_ref()?;
         let mut roots = rustls::RootCertStore::empty();
@@ -270,7 +368,7 @@ impl AuctionPolicy {
         }
     }
 
-    fn validate(&self, configured_validators: &[Address]) -> eyre::Result<()> {
+    fn validate(&self, configured: Option<&[ConnectorConfig]>) -> eyre::Result<()> {
         let Self::Validators(validators) = self else {
             return Ok(());
         };
@@ -281,7 +379,7 @@ impl AuctionPolicy {
                 "duplicate auction validator identity: {validator}"
             );
             eyre::ensure!(
-                configured_validators.contains(validator),
+                configured.is_none_or(|entries| entries.iter().any(|c| c.identity == *validator)),
                 "unknown auction validator identity: {validator}"
             );
         }
@@ -301,6 +399,25 @@ pub struct BuilderConfig {
 
 impl Config {
     pub fn validate(&self) -> eyre::Result<()> {
+        if let Some(pg) = &self.postgres {
+            pg.validate("postgres")?;
+        }
+        if let Some(region) = &self.region {
+            eyre::ensure!(
+                crate::relay_config::valid_instance_id(&self.instance_id),
+                "instance_id must match [A-Za-z0-9][A-Za-z0-9._/-]{{0,79}}"
+            );
+            eyre::ensure!(
+                crate::relay_config::valid_region(region),
+                "region must match [a-z0-9][a-z0-9_-]{{0,39}}"
+            );
+            eyre::ensure!(
+                self.relay_postgres().is_some(),
+                "Postgres config ([postgres] or [block_engine.postgres]) is required when region is set"
+            );
+            gbx_common::registry::validate_tpu_receivers(&self.tpu_receivers)
+                .map_err(|err| eyre::eyre!("{err}"))?;
+        }
         eyre::ensure!(
             (0.0..=1.0).contains(&self.cost_pacer_intercept),
             "cost_pacer_intercept must be within 0..=1"
@@ -321,9 +438,12 @@ impl Config {
             "preconf_addrs requires [block_engine]: its tile sends the preconfirmations"
         );
         if let Some(engine) = &self.block_engine {
+            if let Some(pg) = &engine.postgres {
+                pg.validate("block_engine.postgres")?;
+            }
             eyre::ensure!(
-                engine.postgres.tls_ca_path.is_none() || engine.postgres.tls_server_name.is_some(),
-                "block_engine.postgres.tls_ca_path requires tls_server_name"
+                self.block_engine_postgres().is_some(),
+                "Postgres config ([postgres] or [block_engine.postgres]) is required with [block_engine]"
             );
         }
         for (index, dest) in self.preconf_addrs.iter().enumerate() {
@@ -339,12 +459,11 @@ impl Config {
                 "duplicate Jito block engine: {host}"
             );
         }
-        let validators =
-            self.connectors.iter().map(|connector| connector.identity).collect::<Vec<_>>();
+        let configured = self.validators_path.as_ref().map(|_| self.connectors.as_slice());
         for builder in &self.builders {
             builder
                 .auction
-                .validate(&validators)
+                .validate(configured)
                 .map_err(|error| eyre::eyre!("builder {}: {error}", builder.builder_id))?;
         }
         Ok(())
@@ -459,4 +578,24 @@ where
     }
 
     deserializer.deserialize_any(ClickhouseVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_registry_checks_auction_membership_and_allows_local_instance_ids() {
+        let mut config = Config::load("config.example.toml");
+        config.instance_id = "relay:west".into();
+        config.validate().unwrap();
+        config.builders[0].auction = AuctionPolicy::Validators(vec![Address::new_unique()]);
+        assert!(config.validate().unwrap_err().to_string().contains("unknown auction validator"));
+
+        config.validators_path = None;
+        config.region = Some("west".into());
+        assert!(config.validate().unwrap_err().to_string().contains("instance_id"));
+        config.instance_id = "relay-west".into();
+        config.validate().unwrap();
+    }
 }

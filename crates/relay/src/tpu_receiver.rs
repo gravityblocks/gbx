@@ -141,16 +141,32 @@ impl TpuReceivers {
     /// Connectors are added in index order.
     pub(crate) fn add(&mut self, c: &ConnectorConfig) {
         let idx = self.validators.len();
-        let home = &c.tpu_receiver.home;
-        let first = self.receivers.iter().position(|r| r.id == *home);
-        let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
+        let receivers = self.receiver_order(c.tpu_receiver.as_ref().map(|t| t.home.as_str()));
         self.validators.push(Validator {
             identity: c.identity,
-            receivers: first.into_iter().chain(rest).collect(),
+            receivers,
             last_progress: Instant::now(),
             tpu_routed_here: false,
         });
         self.validator_idx.insert(c.identity, idx);
+    }
+
+    pub(crate) fn update_home(&mut self, idx: usize, home: Option<&str>) {
+        let receivers = self.receiver_order(home);
+        let validator = &mut self.validators[idx];
+        if validator.receivers != receivers {
+            validator.receivers = receivers;
+            self.tpu_addrs_due.push(idx);
+        }
+    }
+
+    fn receiver_order(&self, home: Option<&str>) -> Box<[usize]> {
+        let Some(home) = home else {
+            return Box::new([]);
+        };
+        let first = self.receivers.iter().position(|r| r.id == home);
+        let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
+        first.into_iter().chain(rest).collect()
     }
 
     pub(crate) fn owns(&self, group: Group) -> bool {

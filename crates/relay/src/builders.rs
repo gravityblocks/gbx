@@ -144,6 +144,10 @@ impl Builders {
         self.control.push(message);
     }
 
+    pub(crate) fn queue_bytes(&mut self, bytes: &[u8]) {
+        self.control.push_bytes(bytes);
+    }
+
     pub(crate) fn queue_flow<T: SchemaWrite<DefaultConfig, Src = T>>(&mut self, message: &T) {
         self.flow.push(message);
     }
