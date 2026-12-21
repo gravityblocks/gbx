@@ -35,6 +35,7 @@ fn main() {
     let instance_id = config.instance_id.clone();
 
     let _guard = init_tracing_log("relay", &config.logging, RelaySpine::app_name(), &[]);
+    config.read_vault_secrets().expect("failed to read secrets from Vault");
 
     info!(
         %instance_id,

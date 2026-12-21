@@ -166,6 +166,19 @@ impl Config {
         self.webhook_url.take()
     }
 
+    /// Replaces each `ClickHouse` password written `vault:<name>` with that
+    /// Vault secret.
+    pub fn read_vault_secrets(&mut self) -> eyre::Result<()> {
+        for ch in &mut self.clickhouse {
+            if let Some(name) =
+                ch.password.as_deref().and_then(|p| p.strip_prefix(crate::vault::PREFIX))
+            {
+                ch.password = Some(crate::vault::secret(name)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn admin_listen_addr(&self) -> SocketAddr {
         SocketAddr::new(self.admin_listen_ip, self.admin_port)
     }

@@ -114,3 +114,6 @@ max_days = 30
 database = "relay"
 url = "http://127.0.0.1:8123"
 user = "default"
+# Optional: inline, `env:NAME`, or `vault:<name>` for field `value` of the
+# Vault KV secret solana/<name>, read through the box's Vault Proxy.
+# password = "vault:relay/clickhouse-password"

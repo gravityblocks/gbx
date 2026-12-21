@@ -1,4 +1,4 @@
-//! Keypairs from Vault KV, read through a local Vault Proxy listening on a
+//! Secrets from Vault KV, read through a local Vault Proxy listening on a
 //! unix socket. The proxy adds its own token, so the relay holds no Vault
 //! credential.
 
@@ -16,7 +16,7 @@ use tracing::warn;
 
 const SOCKET: &str = "/run/vault-proxy/proxy.sock";
 const MOUNT: &str = "solana";
-const PREFIX: &str = "vault:";
+pub(crate) const PREFIX: &str = "vault:";
 /// A service started at boot can come up before the proxy has logged in:
 /// retry once a second for about 30 s.
 const ATTEMPTS: u32 = 30;
@@ -33,7 +33,8 @@ pub(crate) fn read_keypair_path(path: &Path) -> eyre::Result<Keypair> {
         .map_err(|_| eyre!("Vault secret {MOUNT}/{name} is not a keypair"))
 }
 
-fn secret(name: &str) -> eyre::Result<String> {
+/// The string in field `value` of `solana/<name>`.
+pub(crate) fn secret(name: &str) -> eyre::Result<String> {
     ensure!(
         !name.is_empty() &&
             name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_')),
