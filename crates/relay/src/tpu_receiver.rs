@@ -141,12 +141,17 @@ impl TpuReceivers {
     /// Connectors are added in index order.
     pub(crate) fn add(&mut self, c: &ConnectorConfig) {
         let idx = self.validators.len();
-        let home = &c.tpu_receiver.home;
-        let first = self.receivers.iter().position(|r| r.id == *home);
-        let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
+        let receivers = match &c.tpu_receiver {
+            Some(tpu) => {
+                let first = self.receivers.iter().position(|r| r.id == tpu.home);
+                let rest = (0..self.receivers.len()).filter(|&r| Some(r) != first);
+                first.into_iter().chain(rest).collect()
+            }
+            None => Box::default(),
+        };
         self.validators.push(Validator {
             identity: c.identity,
-            receivers: first.into_iter().chain(rest).collect(),
+            receivers,
             last_progress: Instant::now(),
             tpu_routed_here: false,
         });
