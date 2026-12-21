@@ -28,3 +28,4 @@ pub mod spine;
 mod stats;
 mod telemetry;
 mod tpu_receiver;
+mod vault;
