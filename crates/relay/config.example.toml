@@ -68,6 +68,7 @@ auth_key_path = "/var/relay/block-engine-auth.key"
 addr = "127.0.0.1:5432"
 database = "gbx"
 user = "relay"
+# Inline, `env:NAME`, or `vault:<name>` as for the ClickHouse password below.
 password = "env:RELAY_POSTGRES_PASSWORD"
 # Set this to require verified TLS. Omit only on a trusted plaintext connection.
 # tls_server_name = "postgres.example.com"

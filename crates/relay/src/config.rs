@@ -166,8 +166,8 @@ impl Config {
         self.webhook_url.take()
     }
 
-    /// Replaces each `ClickHouse` password written `vault:<name>` with that
-    /// Vault secret.
+    /// Replaces each `ClickHouse` password and the block engine's Postgres
+    /// password written `vault:<name>` with that Vault secret.
     pub fn read_vault_secrets(&mut self) -> eyre::Result<()> {
         for ch in &mut self.clickhouse {
             if let Some(name) =
@@ -175,6 +175,12 @@ impl Config {
             {
                 ch.password = Some(crate::vault::secret(name)?);
             }
+        }
+        if let Some(pg) = self.block_engine.as_mut().map(|engine| &mut engine.postgres) &&
+            let Some(name) =
+                pg.password.as_ref().and_then(|p| p.expose().strip_prefix(crate::vault::PREFIX))
+        {
+            pg.password = Some(SecretString::new(crate::vault::secret(name)?));
         }
         Ok(())
     }
