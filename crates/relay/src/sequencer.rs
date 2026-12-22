@@ -14,7 +14,7 @@ use gbx_types::{
         messages::{BuilderId, MiniBlockReward, OfferError, WireMiniBlockBudget},
         progress::SlotMessageV2,
     },
-    consts::{ALPENGLOW_FIRST_SLOT_BUFFER, MAX_ROUND_DURATION, SLOT_DURATION},
+    consts::{ALPENGLOW_FIRST_SLOT_BUFFER, MAX_ROUND_DURATION, SLOT_DURATION, net_jito_weight},
     wire::BatchExecutionResult,
 };
 use rustc_hash::FxHashMap;
@@ -159,14 +159,6 @@ pub(crate) enum Event {
         current_slot: u64,
         last_chosen: Option<StoredMiniBlock>,
     },
-}
-
-/// Jito keeps ~3% of tips plus a ~3% distribution fee before the leader's
-/// commission applies, so the fees scale the weight rather than offset it.
-const JITO_FEE_BPS: u16 = 600;
-
-fn net_jito_weight(bps: u16) -> u16 {
-    (u32::from(bps.min(10_000)) * u32::from(10_000 - JITO_FEE_BPS) / 10_000) as u16
 }
 
 const LEADER_WINDOW_SLOTS: u64 = 4;
