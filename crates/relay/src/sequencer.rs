@@ -24,8 +24,7 @@ use tracing::warn;
 use crate::{
     config::ConnectorConfig,
     offers::{ReceivedMiniBlock, StoredMiniBlock},
-    rpc::{RpcUpdate, SlotBlockhash},
-    slot_tracker::{MAX_BLOCK_COST, SlotTracker, SlotView},
+    slot_tracker::{EpochLeaders, MAX_BLOCK_COST, SlotTracker, SlotView},
     telemetry::OfferOutcome,
 };
 
@@ -175,11 +174,7 @@ pub(crate) struct Sequencer {
     leaders: FxHashMap<Address, Leader>,
     pacing: Pacing,
     state: State,
-    rpc_updates: rtrb::Consumer<RpcUpdate>,
-    /// The last confirmed blockhash fetched from RPC, and its slot. Not the
-    /// connectors': a connector sends one only while its leader sequences,
-    /// and that working bank's hash can be newer than a builder's bank.
-    latest_blockhash: Option<SlotBlockhash>,
+    leader_updates: rtrb::Consumer<EpochLeaders>,
     buf_pool: Vec<Vec<u8>>,
 }
 
@@ -187,15 +182,14 @@ impl Sequencer {
     pub(crate) fn new(
         connectors: &[ConnectorConfig],
         pacing: Pacing,
-        rpc_updates: rtrb::Consumer<RpcUpdate>,
+        leader_updates: rtrb::Consumer<EpochLeaders>,
     ) -> Self {
         let mut sequencer = Self {
             slot_tracker: SlotTracker::new(),
             leaders: FxHashMap::default(),
             pacing,
             state: State::default(),
-            rpc_updates,
-            latest_blockhash: None,
+            leader_updates,
             buf_pool: (0..BUF_POOL_SIZE).map(|_| Vec::with_capacity(BUF_BYTES)).collect(),
         };
         for c in connectors {
@@ -218,10 +212,6 @@ impl Sequencer {
 
     pub(crate) fn round_duration(&self, identity: &Address, slot: u64) -> Duration {
         self.leaders[identity].round_duration(slot)
-    }
-
-    pub(crate) const fn latest_blockhash(&self) -> Option<SlotBlockhash> {
-        self.latest_blockhash
     }
 
     /// Takes `identity`'s Jito tip weight from its handshake, unless config
@@ -488,12 +478,8 @@ impl Sequencer {
     }
 
     pub(crate) fn tick(&mut self, now: Instant) -> Option<Event> {
-        while let Ok(update) = self.rpc_updates.pop() {
-            match update {
-                RpcUpdate::Leaders(leaders) => self.slot_tracker.update_schedule(leaders),
-                // Every fetch replaces the last, even an older one: a bogus slot lasts one refresh.
-                RpcUpdate::Blockhash(latest) => self.latest_blockhash = Some(latest),
-            }
+        while let Ok(leaders) = self.leader_updates.pop() {
+            self.slot_tracker.update_schedule(leaders);
         }
 
         let State::Sequencing(s) = &self.state else { return None };
@@ -752,7 +738,6 @@ mod tests {
     use crate::{
         config::{ConnectorConfig, ValidatorTpuReceiver},
         offers::decode,
-        slot_tracker::EpochLeaders,
     };
 
     /// Just past a deadline.
