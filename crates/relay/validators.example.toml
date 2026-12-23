@@ -15,7 +15,8 @@ jito_tip_weight_bps = 10000
 # Don't preconfirm this leader's mini-blocks.
 # disable_preconfs = true
 # The connector advertises a TPU receiver as this validator's TPU and
-# TPU-forwards; it needs public_tpu_addr and public_tpu_forwards_addr.
+# TPU-forwards; it needs public_tpu_addr and public_tpu_forwards_addr. Leave
+# it out to keep the validator's own TPU, as in a region with no receivers.
 [validators.tpu_receiver]
 # Never reuse a port index: senders cache the address, so another validator
 # on it would be attributed their transactions. A freed index is safe only

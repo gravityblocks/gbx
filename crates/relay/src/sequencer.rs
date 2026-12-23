@@ -749,11 +749,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
-        config::{ConnectorConfig, ValidatorTpuReceiver},
-        offers::decode,
-        slot_tracker::EpochLeaders,
-    };
+    use crate::{config::ConnectorConfig, offers::decode, slot_tracker::EpochLeaders};
 
     /// Just past a deadline.
     fn eps() -> Duration {
@@ -773,7 +769,7 @@ mod tests {
                 round_duration: Duration::from_millis(round_ms),
                 first_slot_round_duration: None,
                 disable_preconfs: false,
-                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
+                tpu_receiver: None,
             }],
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: round_charge },
             rtrb::RingBuffer::new(1).1,
