@@ -47,6 +47,9 @@ const BBR_EXIT_RTT: Nanos = Nanos::from_micros(1_500);
 const BBR_ENTER_HOLD: Nanos = Nanos::from_secs(15);
 const BBR_EXIT_HOLD: Nanos = Nanos::from_secs(300);
 const CC_RETRY_BACKOFF: Nanos = Nanos::from_secs(60);
+/// A kicked connector moves to another relay. It gets this many slots to
+/// settle there before it leads.
+const KICK_LEADER_MARGIN_SLOTS: u64 = 100;
 
 #[derive(Default)]
 struct TcpCc {
@@ -480,10 +483,20 @@ impl Connectors {
             warn!(%identity, "kick requested while connector disconnected");
             return KickConnectorResult::ConnectorDisconnected;
         };
-        if let Some(leader_state) = sequencer.leader_state(&identity) {
-            let current_slot = sequencer.current_slot();
-            warn!(%identity, current_slot, leader_state, "refusing unsafe connector kick");
-            return KickConnectorResult::Unsafe { current_slot, leader_state };
+        let current_slot = sequencer.current_slot();
+        let leader_slot = (current_slot..=current_slot + KICK_LEADER_MARGIN_SLOTS)
+            .find(|&slot| sequencer.leader_at(slot) == Some(identity));
+        if let Some(leader_state) =
+            sequencer.leader_state(&identity).or_else(|| leader_slot.map(|_| "upcoming"))
+        {
+            warn!(
+                %identity,
+                current_slot,
+                leader_state,
+                ?leader_slot,
+                "refusing unsafe connector kick"
+            );
+            return KickConnectorResult::Unsafe { current_slot, leader_state, leader_slot };
         }
 
         self.disconnect(token);
