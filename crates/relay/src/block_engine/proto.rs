@@ -5,7 +5,9 @@
 //! written straight into the output buffer. Unknown fields are skipped, as
 //! protobuf requires.
 
-use flux::timing::Nanos;
+use std::{fmt::Write, net::Ipv6Addr};
+
+use flux::{timing::Nanos, utils::ArrayStr};
 use flux_network::{
     PayloadBuf,
     grpc::{Code, Status},
@@ -301,6 +303,24 @@ pub(super) fn put_round_opened(
     if let Some(ns) = deadline_ns {
         put_timestamp(out, 2, ns);
     }
+}
+
+/// A mempool transaction with the sender IP when known. Readers may truncate
+/// data to meta.size.
+pub(super) fn put_mempool_packet(out: &mut Vec<u8>, data: &[u8], src_addr: [u8; 16]) {
+    if src_addr == [0; 16] {
+        put_packet(out, 3, data);
+        return;
+    }
+
+    let mut addr = ArrayStr::<45>::new();
+    write!(addr, "{}", Ipv6Addr::from(src_addr).to_canonical()).expect("IP address fits");
+    let meta_len = uint_field_len(data.len() as u64) + bytes_field_len(2, addr.len());
+    put_len_key(out, 3, bytes_field_len(1, data.len()) + bytes_field_len(2, meta_len));
+    put_bytes(out, 1, data);
+    put_len_key(out, 2, meta_len);
+    put_uint(out, 1, data.len() as u64);
+    put_bytes(out, 2, addr.as_bytes());
 }
 
 /// A `packet.Packet { data = 1 }` field. Where `data` starts in `out`.

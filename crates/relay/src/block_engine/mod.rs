@@ -297,7 +297,7 @@ impl BlockEngine {
         let identity = self.tx_batches[order.connector].0;
         match Option::from(order.bundle_id) {
             None => {
-                self.queue_transaction(order.connector, bytes);
+                self.queue_transaction(order.connector, bytes, order.src_addr);
                 record_streamed_order(identity, order, [bytes], p);
             }
             Some(ext_uuid) => {
@@ -338,12 +338,12 @@ impl BlockEngine {
 
     /// Batches `tx` into `connector`'s notification, sent at the end of the
     /// loop or once it is full.
-    fn queue_transaction(&mut self, connector: usize, tx: &[u8]) {
+    fn queue_transaction(&mut self, connector: usize, tx: &[u8], src_addr: [u8; 16]) {
         if self.service.mempool.subscribers.is_empty() {
             return;
         }
         let (identity, batch) = &mut self.tx_batches[connector];
-        put_packet(batch, 3, tx);
+        proto::put_mempool_packet(batch, tx, src_addr);
         if batch.len() >= MAX_BATCH_BYTES {
             send_tx_batch(&mut self.grpc, &mut self.service.mempool, identity, batch);
         }
