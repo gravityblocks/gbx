@@ -143,6 +143,7 @@ impl NetworkTile {
             events: VecDeque::with_capacity(16),
             stats: LoopStats::default(),
             status_log: Repeater::every(Duration::from_secs(10)),
+            session_resend: Repeater::every(Duration::from_secs(10)),
             last_loop: Instant::now(),
             mempool_enabled: config.block_engine.is_some(),
             shredstream_group,
@@ -173,6 +174,7 @@ pub(crate) struct State {
     pub(crate) mempool_enabled: bool,
     pub(crate) stats: LoopStats,
     status_log: Repeater,
+    session_resend: Repeater,
     last_loop: Instant,
     shredstream_group: Group,
 }
@@ -204,6 +206,30 @@ impl State {
         }
         if let Some(receiver) = &mut self.jito_receiver {
             receiver.tick(jito_client, now, &mut self.connectors, &self.sequencer);
+        }
+        if self.events.is_empty() && self.sequencer.is_idle() && self.session_resend.fired_at(now) {
+            self.resend_session_state();
+        }
+    }
+
+    /// Repeats the shred receivers, TPU address and Jito subscription state
+    /// sent when a session activated. A connector drops them when it switches
+    /// relays, even if it returns while its session here stays open.
+    fn resend_session_state(&mut self) {
+        for idx in 0..self.connectors.infos.len() {
+            let identity = self.connectors.infos[idx].expected_identity;
+            if !self.sequencer.is_connected(&identity) ||
+                self.sequencer.leader_state(&identity).is_some()
+            {
+                continue;
+            }
+            self.connectors.on_activated(idx);
+            if let Some(receiver) = &mut self.tpu_receiver {
+                receiver.on_activated(idx);
+            }
+            if let Some(receiver) = &self.jito_receiver {
+                receiver.resend(idx, &mut self.connectors);
+            }
         }
     }
 
