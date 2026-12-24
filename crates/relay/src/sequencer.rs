@@ -107,8 +107,9 @@ struct Leader {
     first_slot_round_duration: Duration,
     jito_tip_weight_bps_override: Option<u16>,
     jito_tip_weight_bps: u16,
-    /// It sends progress here, so we sequence its slots.
-    connected: bool,
+    /// When its connector last sent progress; None while it is not active
+    /// here. We sequence the slots of active ones.
+    last_progress: Option<Instant>,
     /// Its connector's last slot and that slot's expected end.
     slot_end: Option<(u64, Nanos)>,
     /// Smoothed round trip to its connector (RFC 6298), if pinged this session.
@@ -162,6 +163,9 @@ pub(crate) enum Event {
 }
 
 const LEADER_WINDOW_SLOTS: u64 = 4;
+/// A connector that sent no progress for this long, several slots, sends it
+/// to another relay: it is no longer active here.
+const ACTIVE_TIMEOUT: Nanos = Nanos::from_secs(3);
 /// How late past its window's grid a leader's slot may be reported before we
 /// take the report as the slot's start.
 const MAX_LATE_SLOT_REPORT: Nanos = Nanos::from_millis(30);
@@ -210,7 +214,7 @@ impl Sequencer {
             first_slot_round_duration: c.first_slot_round_duration.unwrap_or(c.round_duration),
             jito_tip_weight_bps_override: c.jito_tip_weight_bps,
             jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
-            connected: false,
+            last_progress: None,
             slot_end: None,
             srtt: None,
         });
@@ -267,7 +271,14 @@ impl Sequencer {
     }
 
     pub(crate) fn is_connected(&self, identity: &Address) -> bool {
-        self.leaders.get(identity).is_some_and(|leader| leader.connected)
+        self.leaders.get(identity).is_some_and(|leader| leader.last_progress.is_some())
+    }
+
+    /// `identity` is active here, but sent no progress for `ACTIVE_TIMEOUT`.
+    pub(crate) fn is_silent(&self, identity: &Address, now: Instant) -> bool {
+        self.leaders[identity]
+            .last_progress
+            .is_some_and(|last| ACTIVE_TIMEOUT < Nanos::from(now.saturating_sub(last)))
     }
 
     pub(crate) fn srtt(&self, identity: &Address) -> Option<Duration> {
@@ -289,12 +300,12 @@ impl Sequencer {
         self.slot_tracker.leader_at(slot).filter(|leader| self.leaders.contains_key(leader))
     }
 
-    /// `identity`'s session here ended or was replaced: until the new one
+    /// `identity`'s session here ended, was replaced or went silent: until it
     /// sends progress, it is active on another relay, if any. Ends its
     /// leadership here, if it was in one.
     pub(crate) fn deactivate(&mut self, identity: &Address) -> Option<Event> {
         let leader = self.leaders.get_mut(identity).expect("connector identities lead");
-        leader.connected = false;
+        leader.last_progress = None;
         leader.srtt = None;
         let slot = match &self.state {
             State::Sequencing(s) if s.leader == *identity => s.slot,
@@ -327,7 +338,8 @@ impl Sequencer {
         received_at: Instant,
         progress: SlotProgress,
     ) -> (SlotMessageV2, Option<Event>) {
-        self.leaders.get_mut(identity).expect("connector identities lead").connected = true;
+        self.leaders.get_mut(identity).expect("connector identities lead").last_progress =
+            Some(received_at);
         let message = self.slot_message(identity, progress);
         // if leader is ours, only let the actual leader advance the slot, this
         // is to handle slow previous leaders / agave timeout logic
@@ -778,7 +790,7 @@ mod tests {
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: round_charge },
             rtrb::RingBuffer::new(1).1,
         );
-        seq.leaders.get_mut(&leader).unwrap().connected = true;
+        seq.leaders.get_mut(&leader).unwrap().last_progress = Some(Instant::now());
         let other = Address::new_unique();
         let leaders = (0..64).map(|slot| if slot <= last_ours { leader } else { other }).collect();
         seq.slot_tracker.update_schedule(EpochLeaders { first_slot: 0, leaders });
@@ -817,6 +829,24 @@ mod tests {
             Event::StartRound { budget, .. } => budget.cost_budget,
             _ => panic!("not a round start"),
         }
+    }
+
+    #[test]
+    fn a_silent_connector_leads_no_slots_here() {
+        let leader = Address::new_unique();
+        let t0 = Instant::now();
+        let mut seq = sequencer(leader, 40, 0, 10);
+        seq.leaders.get_mut(&leader).unwrap().last_progress = Some(t0);
+        let timeout = t0 + Duration::from(ACTIVE_TIMEOUT);
+        assert!(!seq.is_silent(&leader, timeout));
+        assert!(seq.is_silent(&leader, timeout + eps() * 10u64));
+
+        // Another connector's progress still moves the slot.
+        assert!(seq.deactivate(&leader).is_none());
+        assert!(!seq.is_silent(&leader, timeout + eps() * 10u64));
+        assert!(progress(&mut seq, 8, t0).is_none());
+        assert!(seq.on_slot_last_shred(8, t0).is_none());
+        assert!(seq.is_idle());
     }
 
     #[test]

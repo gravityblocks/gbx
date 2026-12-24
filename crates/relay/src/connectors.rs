@@ -675,6 +675,18 @@ impl State {
         }
     }
 
+    /// A connector can move to another relay with its session here still up:
+    /// only its progress stops.
+    pub(crate) fn deactivate_silent_connectors(&mut self, now: Instant) {
+        for idx in 0..self.connectors.infos.len() {
+            let identity = self.connectors.infos[idx].expected_identity;
+            if self.sequencer.is_silent(&identity, now) {
+                info!(%identity, "connector sends no progress; no longer active here");
+                self.deactivate(&identity);
+            }
+        }
+    }
+
     fn on_connector_ready(
         &mut self,
         idx: usize,
@@ -759,9 +771,6 @@ impl State {
                     if let Some(receiver) = &mut self.tpu_receiver {
                         receiver.on_activated(idx);
                     }
-                }
-                if let Some(receiver) = &mut self.tpu_receiver {
-                    receiver.on_progress(idx, now);
                 }
                 if returned && let Some(receiver) = &self.jito_receiver {
                     receiver.on_returned(idx, &mut self.connectors);
@@ -957,6 +966,7 @@ mod tests {
     struct Relay {
         tile: NetworkTile,
         producers: RelaySpineProducers,
+        identity: Address,
         now: Instant,
         _dir: tempfile::TempDir,
     }
@@ -977,9 +987,10 @@ mod tests {
                 OrderStore::new(64),
             );
             let producers = RelaySpine::new_with_base_dir(dir.path(), None).attach_producers(&tile);
+            let identity = config.connectors[0].identity;
             tile.state.connectors.infos[0].token = Some(SESSION);
             tile.state.connectors.token_to_info.insert(SESSION, 0);
-            Self { tile, producers, now: Instant::now(), _dir: dir }
+            Self { tile, producers, identity, now: Instant::now(), _dir: dir }
         }
 
         /// The connector starts `slot`. What the relay sends it for that.
@@ -1005,12 +1016,8 @@ mod tests {
                 &self.producers,
             );
 
-            state.jito_receiver.as_mut().unwrap().tick(
-                &mut self.tile.jito_client,
-                self.now,
-                &mut state.connectors,
-                &state.sequencer,
-            );
+            self.tick_jito();
+            let state = &mut self.tile.state;
             state.tpu_receiver.as_mut().unwrap().flush(&mut self.tile.net, &mut state.connectors);
             let shreds = state.connectors.shred_receivers_due.drain(..).map(|_| "shred receivers");
             let messages =
@@ -1024,8 +1031,19 @@ mod tests {
             shreds.chain(messages).collect()
         }
 
+        fn tick_jito(&mut self) {
+            let state = &mut self.tile.state;
+            state.jito_receiver.as_mut().unwrap().tick(
+                &mut self.tile.jito_client,
+                self.now,
+                &mut state.connectors,
+                &state.sequencer,
+            );
+        }
+
         fn wait(&mut self, millis: u64) {
             self.now += Duration::from_millis(millis);
+            self.tile.state.deactivate_silent_connectors(self.now);
         }
     }
 
@@ -1041,10 +1059,18 @@ mod tests {
         relay.wait(200);
         assert_eq!(relay.progress(2), [""; 0]);
 
+        // It returns before its silence shows.
         relay.tile.state.connectors.join_flow(Token(SESSION.0 + 1), 0);
         relay.wait(200);
         assert_eq!(sorted(relay.progress(3)), all);
         relay.wait(200);
         assert_eq!(relay.progress(4), [""; 0]);
+
+        // It returns after, with no new flow.
+        relay.wait(3_100);
+        assert!(!relay.tile.state.sequencer.is_connected(&relay.identity));
+        relay.tick_jito();
+        relay.wait(200);
+        assert_eq!(sorted(relay.progress(20)), all);
     }
 }

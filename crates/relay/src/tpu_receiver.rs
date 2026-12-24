@@ -24,9 +24,6 @@ use crate::{
 /// advertise it, or stop. Senders cache a TPU address for long, so a
 /// receiver's restart must not move its validators.
 const ADVERTISE_GRACE: Nanos = Nanos::from_secs(5);
-/// A connector that sent no progress for this long, several slots, sends it
-/// to another relay: it is no longer listed as active here.
-const ACTIVE_TIMEOUT: Nanos = Nanos::from_secs(3);
 
 /// What a receiver's flow carried.
 #[allow(clippy::large_enum_variant)]
@@ -64,7 +61,6 @@ struct Validator {
     identity: Address,
     /// The receivers to advertise, first choice first.
     receivers: Box<[usize]>,
-    last_progress: Instant,
     tpu_routed_here: bool,
 }
 
@@ -147,7 +143,6 @@ impl TpuReceivers {
         self.validators.push(Validator {
             identity: c.identity,
             receivers: first.into_iter().chain(rest).collect(),
-            last_progress: Instant::now(),
             tpu_routed_here: false,
         });
         self.validator_idx.insert(c.identity, idx);
@@ -160,18 +155,14 @@ impl TpuReceivers {
     /// Connector `idx` became active here, or may have returned.
     pub(crate) fn on_activated(&mut self, idx: usize) {
         self.tpu_addrs_due.push(idx);
-    }
-
-    pub(crate) fn on_progress(&mut self, idx: usize, now: Instant) {
         let validator = &mut self.validators[idx];
-        validator.last_progress = now;
         if !validator.tpu_routed_here {
             validator.tpu_routed_here = true;
             self.routes_due = true;
         }
     }
 
-    /// `identity`'s session here ended: the receivers stop sending its
+    /// `identity` is no longer active here: the receivers stop sending its
     /// transactions here at once.
     pub(crate) fn on_deactivated(&mut self, identity: &Address) {
         let validator = &mut self.validators[self.validator_idx[identity]];
@@ -185,20 +176,7 @@ impl TpuReceivers {
         if !self.scan.fired_at(now) {
             return;
         }
-        self.unroute_silent_validators(now);
         self.update_advertised_receivers(now);
-    }
-
-    /// A connector can move to another relay with its session here still up:
-    /// only its progress stops.
-    fn unroute_silent_validators(&mut self, now: Instant) {
-        for validator in &mut self.validators {
-            let silent = Nanos::from(now.saturating_sub(validator.last_progress)) > ACTIVE_TIMEOUT;
-            if validator.tpu_routed_here && silent {
-                validator.tpu_routed_here = false;
-                self.routes_due = true;
-            }
-        }
     }
 
     fn update_advertised_receivers(&mut self, now: Instant) {
