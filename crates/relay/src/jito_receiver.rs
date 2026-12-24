@@ -190,6 +190,13 @@ impl JitoReceiver {
         self.validators.push(Validator { identity, session: None, logins });
     }
 
+    /// Repeats `BlockEngineSubscriptions(true)` to the session it was sent to.
+    pub(crate) fn resend(&self, idx: usize, connectors: &mut Connectors) {
+        if let Some(token) = self.validators[idx].session {
+            connectors.queue(token, RelayToConnector::BlockEngineSubscriptions(true));
+        }
+    }
+
     pub(crate) fn tick(
         &mut self,
         client: &mut GrpcClient,
