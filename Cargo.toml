@@ -22,7 +22,7 @@ backtrace = "0.3.76"
 bincode = "=1"
 borsh = { version = "1.6.1", features = ["derive"] }
 bs58 = "0.5.1"
-clickhouse = { version = "0.15.1", features = ["inserter", "uuid"] }
+clickhouse = { version = "0.15.3", features = ["inserter", "uuid"] }
 const-hex = "1.19.1"
 crossbeam-utils = "0.8.21"
 dotenvy = "0.15.7"
