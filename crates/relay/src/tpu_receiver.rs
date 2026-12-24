@@ -157,7 +157,7 @@ impl TpuReceivers {
         group == self.group || group == self.flow_group
     }
 
-    /// Connector `idx` became active here.
+    /// Connector `idx` became active here, or may have returned.
     pub(crate) fn on_activated(&mut self, idx: usize) {
         self.tpu_addrs_due.push(idx);
     }

@@ -53,9 +53,9 @@ struct BatchHeader {
 }
 
 pub struct NetworkTile {
-    net: Network,
-    jito_client: GrpcClient,
-    state: State,
+    pub(crate) net: Network,
+    pub(crate) jito_client: GrpcClient,
+    pub(crate) state: State,
 }
 
 impl NetworkTile {

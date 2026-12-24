@@ -65,6 +65,9 @@ pub(crate) struct ConnectorInfo {
     /// The socket that joined the session to carry orders and results; it
     /// closes with the session.
     flow_token: Option<Token>,
+    /// The flow joined since the last progress. The connector may have been on
+    /// another relay before it, and dropped what we sent when it activated.
+    flow_rejoined: bool,
     peer_addr: Option<SocketAddr>,
     /// The oldest unanswered ping.
     pending_ping: Option<(u64, Instant)>,
@@ -187,6 +190,7 @@ impl Connectors {
             serialized_info: Vec::with_capacity(1024),
             token: None,
             flow_token: None,
+            flow_rejoined: false,
             peer_addr: None,
             pending_ping: None,
             rtt_metric: CONNECTOR_RTT_US.with_label_values(&[&c.identity.to_string()]),
@@ -367,6 +371,7 @@ impl Connectors {
 
     fn join_flow(&mut self, token: Token, idx: usize) {
         self.token_to_info.insert(token, idx);
+        self.infos[idx].flow_rejoined = true;
         if let Some(previous) = self.infos[idx].flow_token.replace(token) {
             self.disconnect(previous);
         }
@@ -748,15 +753,18 @@ impl State {
                 );
             }
             ConnectorToRelay::Progress(progress) => {
-                let activated = !self.sequencer.is_connected(&identity);
-                if activated {
+                let returned = std::mem::take(&mut self.connectors.infos[idx].flow_rejoined);
+                if returned || !self.sequencer.is_connected(&identity) {
                     self.connectors.on_activated(idx);
-                }
-                if let Some(receiver) = &mut self.tpu_receiver {
-                    if activated {
+                    if let Some(receiver) = &mut self.tpu_receiver {
                         receiver.on_activated(idx);
                     }
+                }
+                if let Some(receiver) = &mut self.tpu_receiver {
                     receiver.on_progress(idx, now);
+                }
+                if returned && let Some(receiver) = &self.jito_receiver {
+                    receiver.on_returned(idx, &mut self.connectors);
                 }
 
                 let prev_slot = self.sequencer.current_slot();
@@ -903,4 +911,140 @@ fn on_handshake(token: Token, identity: Address, payload: &[u8]) -> Option<Sessi
         return None;
     }
     Some(SessionLogin::Handshake(handshake))
+}
+
+#[cfg(test)]
+mod tests {
+    use flux::spine::FluxSpine;
+    use gbx_common::rpc::RpcEndpoint;
+    use gbx_types::{SlotProgress, ffi_safety::FfiOption};
+
+    use super::*;
+    use crate::{config::Config, network::NetworkTile, order_store::OrderStore, spine::RelaySpine};
+
+    const CONFIG: &str = r#"
+        instance_id = "TEST"
+        network_core = 1
+        data_gatherer_core = 2
+        rpc_url = "http://127.0.0.1:1"
+        connector_listen_addr = "127.0.0.1:0"
+        cost_pacer_intercept = 0.3
+        shred_receiver_addresses = ["127.0.0.1:1"]
+        shredstream_addr = "127.0.0.1:1"
+        validators_path = "validators.toml"
+        jito_block_engines = ["127.0.0.1"]
+        builders = []
+        [logging.stdout]
+        enabled = false
+        level = "info"
+        [logging.file]
+        enabled = false
+        level = "info"
+        max_days = 1
+    "#;
+    const VALIDATORS: &str = r#"
+        [[tpu_receivers]]
+        id = "tpu-1"
+        addr = "127.0.0.1:1"
+        [[validators]]
+        identity = "So11111111111111111111111111111111111111112"
+        round_duration_ms = 50
+        tpu_receiver = { port_index = 0, home = "tpu-1" }
+    "#;
+    const SESSION: Token = Token(1 << 20);
+
+    /// A relay whose one connector has a session, but is not active yet.
+    struct Relay {
+        tile: NetworkTile,
+        producers: RelaySpineProducers,
+        now: Instant,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Relay {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("relay.toml");
+            std::fs::write(&path, CONFIG).unwrap();
+            std::fs::write(dir.path().join("validators.toml"), VALIDATORS).unwrap();
+            let config = Config::load(path.to_str().unwrap());
+            let rpc = RpcEndpoint::new("http://127.0.0.1:1", None).unwrap();
+            let mut tile = NetworkTile::new(
+                &config,
+                rpc,
+                rtrb::RingBuffer::new(1).1,
+                rtrb::RingBuffer::new(1).1,
+                OrderStore::new(64),
+            );
+            let producers = RelaySpine::new_with_base_dir(dir.path(), None).attach_producers(&tile);
+            tile.state.connectors.infos[0].token = Some(SESSION);
+            tile.state.connectors.token_to_info.insert(SESSION, 0);
+            Self { tile, producers, now: Instant::now(), _dir: dir }
+        }
+
+        /// The connector starts `slot`. What the relay sends it for that.
+        fn progress(&mut self, slot: u64) -> Vec<&'static str> {
+            let progress = ConnectorToRelay::Progress(SlotProgress {
+                slot_num: slot,
+                observed_at: Nanos::now(),
+                current_slot_progress: 0,
+                slot_duration_override_ms: FfiOption::None,
+                next_leadership: FfiOption::None,
+                latest_blockhash: FfiOption::None,
+            });
+            let state = &mut self.tile.state;
+            let event = NetworkEvent::Message {
+                group: state.connectors.group,
+                token: SESSION,
+                payload: &wincode::serialize(&progress).unwrap(),
+                send_ts: Nanos::now(),
+            };
+            state.on_connector_event(
+                &event,
+                IngestionTime::new(Nanos::now(), self.now),
+                &self.producers,
+            );
+
+            state.jito_receiver.as_mut().unwrap().tick(
+                &mut self.tile.jito_client,
+                self.now,
+                &mut state.connectors,
+                &state.sequencer,
+            );
+            state.tpu_receiver.as_mut().unwrap().flush(&mut self.tile.net, &mut state.connectors);
+            let shreds = state.connectors.shred_receivers_due.drain(..).map(|_| "shred receivers");
+            let messages =
+                state.connectors.to_send.drain(..).filter_map(|(_, frame)| match frame {
+                    ToConnector::Message(RelayToConnector::TpuAddress(_)) => Some("TPU address"),
+                    ToConnector::Message(RelayToConnector::BlockEngineSubscriptions(true)) => {
+                        Some("Jito subscriptions")
+                    }
+                    _ => None,
+                });
+            shreds.chain(messages).collect()
+        }
+
+        fn wait(&mut self, millis: u64) {
+            self.now += Duration::from_millis(millis);
+        }
+    }
+
+    #[test]
+    fn a_returning_connector_gets_its_relay_state_again() {
+        let all = ["shred receivers", "TPU address", "Jito subscriptions"];
+        let sorted = |mut sent: Vec<&'static str>| {
+            sent.sort_unstable_by_key(|message| all.iter().position(|m| m == message));
+            sent
+        };
+        let mut relay = Relay::new();
+        assert_eq!(sorted(relay.progress(1)), all);
+        relay.wait(200);
+        assert_eq!(relay.progress(2), [""; 0]);
+
+        relay.tile.state.connectors.join_flow(Token(SESSION.0 + 1), 0);
+        relay.wait(200);
+        assert_eq!(sorted(relay.progress(3)), all);
+        relay.wait(200);
+        assert_eq!(relay.progress(4), [""; 0]);
+    }
 }
