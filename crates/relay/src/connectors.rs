@@ -389,7 +389,7 @@ impl Connectors {
 
     /// Unbinds `token` now, so its later frames find no session, and closes
     /// it after the poll.
-    /// The connector whose session it ended, if any.
+    /// The connector to deactivate, if any.
     pub(crate) fn disconnect(&mut self, token: Token) -> Option<Address> {
         self.to_disconnect.push(token);
         self.end_session(token)
@@ -397,7 +397,7 @@ impl Connectors {
 
     /// Forgets `token`. Safe to call twice: whoever gets there second finds
     /// nothing.
-    /// The connector whose session it ended, if any.
+    /// The connector to deactivate, if any.
     pub(crate) fn end_session(&mut self, token: Token) -> Option<Address> {
         if let Some((_, auth)) = self.pending_auth.remove(&token) {
             if let PendingAuth::Handshake { flow_token: Some(flow), .. } = auth {
@@ -419,7 +419,11 @@ impl Connectors {
         let info = &mut self.infos[idx];
         if info.flow_token == Some(token) {
             info.flow_token = None;
-            return None;
+            // Losing the UDP flow makes a multi-relay connector fail over while
+            // keeping its TCP session up; deactivate until it sends progress
+            // here again.
+            warn!(identity = %info.expected_identity, "connector flow disconnected");
+            return Some(info.expected_identity);
         }
         // A reconnect may have bound a new token before the old one's
         // `Disconnected` arrived.
@@ -663,7 +667,7 @@ impl State {
         }
     }
 
-    fn deactivate(&mut self, identity: &Address) {
+    pub(crate) fn deactivate(&mut self, identity: &Address) {
         self.events.extend(self.sequencer.deactivate(identity));
         if let Some(receiver) = &mut self.tpu_receiver {
             receiver.on_deactivated(identity);
@@ -751,12 +755,9 @@ impl State {
                 let activated = !self.sequencer.is_connected(&identity);
                 if activated {
                     self.connectors.on_activated(idx);
-                }
-                if let Some(receiver) = &mut self.tpu_receiver {
-                    if activated {
+                    if let Some(receiver) = &mut self.tpu_receiver {
                         receiver.on_activated(idx);
                     }
-                    receiver.on_progress(idx, now);
                 }
 
                 let prev_slot = self.sequencer.current_slot();
@@ -903,4 +904,67 @@ fn on_handshake(token: Token, identity: Address, payload: &[u8]) -> Option<Sessi
         return None;
     }
     Some(SessionLogin::Handshake(handshake))
+}
+
+#[cfg(test)]
+mod tests {
+    use flux_network::{TcpGroupConfig, UdpGroupConfigV2};
+
+    use super::*;
+    use crate::config::ValidatorTpuReceiver;
+
+    fn connectors_with(identity: Address) -> Connectors {
+        let mut net = Network::default();
+        let group = net.add_group(TcpGroupConfig { name: "connectors", ..Default::default() });
+        let flow_group =
+            net.add_group(UdpGroupConfigV2 { name: "connector_flow", ..Default::default() });
+        Connectors::new(
+            group,
+            flow_group,
+            &[ConnectorConfig {
+                identity,
+                jito_tip_weight_bps: None,
+                round_duration: Duration::from_millis(50),
+                first_slot_round_duration: None,
+                disable_preconfs: false,
+                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
+            }],
+            &[],
+            &[],
+            rtrb::RingBuffer::new(1).1,
+        )
+    }
+
+    #[test]
+    fn flow_disconnect_deactivates_without_ending_tcp_session() {
+        let identity = Address::new_unique();
+        let mut connectors = connectors_with(identity);
+        let tcp = Token(1);
+        let flow1 = Token(2);
+        let flow2 = Token(3);
+
+        connectors.infos[0].token = Some(tcp);
+        connectors.infos[0].serialized_info = vec![1, 2, 3];
+        connectors.token_to_info.insert(tcp, 0);
+        connectors.join_flow(flow1, 0);
+
+        // Replacing a flow token does not deactivate the connector.
+        connectors.join_flow(flow2, 0);
+        assert_eq!(connectors.infos[0].flow_token, Some(flow2));
+        assert_eq!(connectors.end_session(flow1), None);
+
+        // Losing the active flow socket deactivates, while keeping the TCP
+        // session up as standby.
+        assert_eq!(connectors.end_session(flow2), Some(identity));
+        assert_eq!(connectors.infos[0].flow_token, None);
+        assert_eq!(connectors.infos[0].token, Some(tcp));
+        assert_eq!(connectors.infos[0].serialized_info, [1, 2, 3]);
+
+        // Ending the TCP session tears down any rejoined flow once.
+        connectors.join_flow(flow1, 0);
+        assert_eq!(connectors.end_session(tcp), Some(identity));
+        assert_eq!(connectors.infos[0].token, None);
+        assert_eq!(connectors.infos[0].flow_token, None);
+        assert_eq!(connectors.end_session(flow1), None);
+    }
 }

@@ -107,8 +107,9 @@ struct Leader {
     first_slot_round_duration: Duration,
     jito_tip_weight_bps_override: Option<u16>,
     jito_tip_weight_bps: u16,
-    /// It sends progress here, so we sequence its slots.
-    connected: bool,
+    /// When it last sent progress here; `Some` while it is active on this
+    /// relay.
+    last_progress: Option<Instant>,
     /// Its connector's last slot and that slot's expected end.
     slot_end: Option<(u64, Nanos)>,
     /// Smoothed round trip to its connector (RFC 6298), if pinged this session.
@@ -165,6 +166,9 @@ const LEADER_WINDOW_SLOTS: u64 = 4;
 /// How late past its window's grid a leader's slot may be reported before we
 /// take the report as the slot's start.
 const MAX_LATE_SLOT_REPORT: Nanos = Nanos::from_millis(30);
+/// A connector that sent no progress for this long, several slots, moved to
+/// another relay with its TCP session still up.
+const ACTIVE_TIMEOUT: Nanos = Nanos::from_secs(3);
 
 const BUF_POOL_SIZE: usize = 8;
 /// 1 MiB: enough for a large mini block; a larger one grows its buffer.
@@ -210,7 +214,7 @@ impl Sequencer {
             first_slot_round_duration: c.first_slot_round_duration.unwrap_or(c.round_duration),
             jito_tip_weight_bps_override: c.jito_tip_weight_bps,
             jito_tip_weight_bps: net_jito_weight(c.jito_tip_weight_bps.unwrap_or(10_000)),
-            connected: false,
+            last_progress: None,
             slot_end: None,
             srtt: None,
         });
@@ -267,7 +271,7 @@ impl Sequencer {
     }
 
     pub(crate) fn is_connected(&self, identity: &Address) -> bool {
-        self.leaders.get(identity).is_some_and(|leader| leader.connected)
+        self.leaders.get(identity).is_some_and(|leader| leader.last_progress.is_some())
     }
 
     pub(crate) fn srtt(&self, identity: &Address) -> Option<Duration> {
@@ -294,7 +298,7 @@ impl Sequencer {
     /// leadership here, if it was in one.
     pub(crate) fn deactivate(&mut self, identity: &Address) -> Option<Event> {
         let leader = self.leaders.get_mut(identity).expect("connector identities lead");
-        leader.connected = false;
+        leader.last_progress = None;
         leader.srtt = None;
         let slot = match &self.state {
             State::Sequencing(s) if s.leader == *identity => s.slot,
@@ -316,6 +320,15 @@ impl Sequencer {
         })
     }
 
+    /// An active connector that sent no progress for longer than
+    /// [`ACTIVE_TIMEOUT`], if any.
+    pub(crate) fn silent(&self, now: Instant) -> Option<Address> {
+        self.leaders.iter().find_map(|(&id, leader)| {
+            let last = leader.last_progress?;
+            (Nanos::from(now.saturating_sub(last)) > ACTIVE_TIMEOUT).then_some(id)
+        })
+    }
+
     fn idle(&self, slot: u64) -> State {
         let is_warmup = (1..=WARMUP_SLOTS).any(|k| self.leader_here(slot + k).is_some());
         State::Idle { is_warmup }
@@ -327,7 +340,8 @@ impl Sequencer {
         received_at: Instant,
         progress: SlotProgress,
     ) -> (SlotMessageV2, Option<Event>) {
-        self.leaders.get_mut(identity).expect("connector identities lead").connected = true;
+        self.leaders.get_mut(identity).expect("connector identities lead").last_progress =
+            Some(received_at);
         let message = self.slot_message(identity, progress);
         // if leader is ours, only let the actual leader advance the slot, this
         // is to handle slow previous leaders / agave timeout logic
@@ -778,7 +792,7 @@ mod tests {
             Pacing { cost_pacer_intercept: 1.0, market_tick_cost: round_charge },
             rtrb::RingBuffer::new(1).1,
         );
-        seq.leaders.get_mut(&leader).unwrap().connected = true;
+        seq.leaders.get_mut(&leader).unwrap().last_progress = Some(Instant::now());
         let other = Address::new_unique();
         let leaders = (0..64).map(|slot| if slot <= last_ours { leader } else { other }).collect();
         seq.slot_tracker.update_schedule(EpochLeaders { first_slot: 0, leaders });
@@ -958,5 +972,69 @@ mod tests {
         let (outcome, best) = offer(a, &other, 10);
         assert!(matches!(outcome, OfferOutcome::Best));
         assert_ne!(best, held);
+    }
+
+    #[test]
+    fn silent_connector_deactivates_and_stops_opening_rounds() {
+        let leader = Address::new_unique();
+        let other = Address::new_unique();
+        let mut seq = Sequencer::new(
+            &[ConnectorConfig {
+                identity: leader,
+                jito_tip_weight_bps: None,
+                round_duration: Duration::from_millis(50),
+                first_slot_round_duration: None,
+                disable_preconfs: false,
+                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
+            }],
+            Pacing { cost_pacer_intercept: 1.0, market_tick_cost: 0 },
+            rtrb::RingBuffer::new(1).1,
+        );
+        // `leader` leads slots 11..15; another validator leads 0..11 and
+        // 15..64.
+        let leaders =
+            (0..64).map(|slot| if (11..15).contains(&slot) { leader } else { other }).collect();
+        seq.slot_tracker.update_schedule(EpochLeaders { first_slot: 0, leaders });
+
+        let t0 = Instant::now();
+        let slot_progress = |slot| SlotProgress {
+            slot_num: slot,
+            observed_at: Nanos::now(),
+            current_slot_progress: 0,
+            slot_duration_override_ms: FfiOption::None,
+            next_leadership: FfiOption::None,
+            latest_blockhash: FfiOption::None,
+        };
+        seq.on_progress(&leader, t0, slot_progress(10));
+        assert!(seq.is_connected(&leader));
+
+        // Still active before `ACTIVE_TIMEOUT`.
+        assert_eq!(seq.silent(t0 + Duration::from_secs(2)), None);
+        assert!(seq.is_connected(&leader));
+
+        // Open an early round for slot 11 while still active.
+        assert!(matches!(
+            seq.on_slot_last_shred(10, t0 + Duration::from_secs(2)),
+            Some(Event::StartRound { identity, .. }) if identity == leader
+        ));
+
+        // Past `ACTIVE_TIMEOUT`, the leader is reported silent and deactivating
+        // ends its open round.
+        let after = t0 + ACTIVE_TIMEOUT + Duration::from_millis(200);
+        assert_eq!(seq.silent(after), Some(leader));
+        let event = seq.deactivate(&leader);
+        assert!(matches!(
+            event,
+            Some(Event::EndSequencing { identity, slot: 11, .. }) if identity == leader
+        ));
+        assert_eq!(seq.silent(after), None);
+        assert!(!seq.is_connected(&leader));
+        assert!(seq.leader_here(11).is_none());
+        assert!(seq.on_slot_last_shred(10, after).is_none());
+
+        // Sending progress again reactivates the connector.
+        seq.on_progress(&leader, after + Duration::from_millis(100), slot_progress(10));
+        assert!(seq.is_connected(&leader));
+        assert_eq!(seq.leader_here(11), Some(leader));
     }
 }

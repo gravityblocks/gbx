@@ -143,6 +143,7 @@ impl NetworkTile {
             events: VecDeque::with_capacity(16),
             stats: LoopStats::default(),
             status_log: Repeater::every(Duration::from_secs(10)),
+            silence_scan: Repeater::every(Duration::from_millis(100)),
             last_loop: Instant::now(),
             mempool_enabled: config.block_engine.is_some(),
             shredstream_group,
@@ -173,6 +174,7 @@ pub(crate) struct State {
     pub(crate) mempool_enabled: bool,
     pub(crate) stats: LoopStats,
     status_log: Repeater,
+    silence_scan: Repeater,
     last_loop: Instant,
     shredstream_group: Group,
 }
@@ -186,6 +188,12 @@ impl State {
         while let Ok(added) = self.added_rx.pop() {
             for config in &added {
                 self.add_validator(config);
+            }
+        }
+        if self.silence_scan.fired_at(now) {
+            while let Some(identity) = self.sequencer.silent(now) {
+                warn!(%identity, "connector stopped sending progress; deactivating");
+                self.deactivate(&identity);
             }
         }
         self.connectors.tick(now, &mut self.sequencer, self.tpu_receiver.as_mut());
