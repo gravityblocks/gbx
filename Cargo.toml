@@ -14,6 +14,7 @@ gbx-types = { path = "crates/types" }
 
 agave-scheduler-bindings = "8.0.0"
 agave-scheduler-handshake = "10.0.0"
+agave-transaction-view = "10.1.0"
 anyhow = "1.0.102"
 async-stream = "0.3.6"
 async-trait = "0.1.89"

@@ -191,10 +191,6 @@ impl MarketTick {
         }
     }
 
-    pub(crate) fn is_on(&self) -> bool {
-        self.ticker.is_some()
-    }
-
     /// What the leader charges a round's tick against its block, at most; 0
     /// while ticks are off.
     pub(crate) fn cost(&self) -> u64 {
@@ -336,7 +332,6 @@ mod tests {
     use super::*;
     use crate::{
         config::{ConnectorConfig, ValidatorTpuReceiver},
-        rpc::RpcUpdate,
         sequencer::{Event, Pacing, Sequencer},
         slot_tracker::EpochLeaders,
     };
@@ -396,29 +391,30 @@ mod tests {
         assert_eq!(WireSharableTx { tx_bytes: &bytes }.try_sig_prefix(), Some(SigPrefix(sig)));
     }
 
+    const LATEST: Option<SlotBlockhash> =
+        Some(SlotBlockhash { slot: 1, blockhash: [3; 32], last_valid_height: 151 });
+
     #[test]
     fn blockhash_is_fresh_for_149_slots() {
-        let latest = Some(SlotBlockhash { slot: 1_000, blockhash: [3; 32] });
-        assert_eq!(fresh_blockhash(latest, 1_000), Some([3; 32]));
-        assert_eq!(fresh_blockhash(latest, 1_149), Some([3; 32]));
-        assert_eq!(fresh_blockhash(latest, 1_150), None);
-        assert_eq!(fresh_blockhash(None, 1_000), None);
+        assert_eq!(fresh_blockhash(LATEST, 1), Some([3; 32]));
+        assert_eq!(fresh_blockhash(LATEST, 150), Some([3; 32]));
+        assert_eq!(fresh_blockhash(LATEST, 151), None);
+        assert_eq!(fresh_blockhash(None, 1), None);
     }
 
     #[test]
     fn no_tick_without_a_fresh_blockhash() {
         let mut ticker = ticker();
         let mut bytes = Vec::new();
-        let latest = Some(SlotBlockhash { slot: 1_000, blockhash: [3; 32] });
         assert_eq!(
-            ticker.write_tx_if_blockhash_fresh(&mut bytes, latest, 1_150, Nanos(2_000), 50_000_000),
+            ticker.write_tx_if_blockhash_fresh(&mut bytes, LATEST, 151, Nanos(2_000), 50_000_000),
             None
         );
         assert_eq!(bytes, [] as [u8; 0]);
         assert_eq!(ticker.last_timestamp_ns, 0);
 
         ticker
-            .write_tx_if_blockhash_fresh(&mut bytes, latest, 1_149, Nanos(2_000), 50_000_000)
+            .write_tx_if_blockhash_fresh(&mut bytes, LATEST, 150, Nanos(2_000), 50_000_000)
             .unwrap();
         let tx: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
         assert_eq!(*tx.message.recent_blockhash(), [3; 32].into());
@@ -436,8 +432,6 @@ mod tests {
         assert_eq!(stamp_at(5_000), 5_001);
         assert_eq!(stamp_at(4_000), 5_002);
     }
-
-    const LATEST: Option<SlotBlockhash> = Some(SlotBlockhash { slot: 1, blockhash: [3; 32] });
 
     fn stamp(blockhash: Option<SlotBlockhash>) -> TickStamp {
         TickStamp { blockhash, timestamp: Nanos(2_000), target_interval_ns: 50_000_000 }
@@ -529,7 +523,7 @@ mod tests {
         let (mut rpc, rpc_updates) = rtrb::RingBuffer::new(1);
         let other = Address::new_from_array([9; 32]);
         let leaders = ours.iter().map(|&ours| if ours { leader() } else { other }).collect();
-        rpc.push(RpcUpdate::Leaders(EpochLeaders { first_slot: 10, leaders })).unwrap();
+        rpc.push(EpochLeaders { first_slot: 10, leaders }).unwrap();
         let mut sequencer = Sequencer::new(
             &[ConnectorConfig {
                 identity: leader(),

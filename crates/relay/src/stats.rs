@@ -18,6 +18,7 @@ pub(crate) struct LoopStats {
     /// Most builder flow frames left waiting by the forwarding budget.
     pub(crate) flow_backlog_max: usize,
     pub(crate) orders_forwarded: u64,
+    pub(crate) orders_dropped_dead: u64,
     pub(crate) mempool_published: u64,
     /// Chosen mini-blocks not sent: orders overwritten, or the leader's
     /// connector disconnected or refused them.
@@ -48,6 +49,7 @@ impl LoopStats {
             ("dispatch_max_ns", ns(self.dispatch)),
             ("flow_backlog_max", self.flow_backlog_max as i64),
             ("orders_forwarded", self.orders_forwarded as i64),
+            ("orders_dropped_dead", self.orders_dropped_dead as i64),
             ("mempool_published", self.mempool_published as i64),
             ("order_store_entries", order_store_entries as i64),
             ("chosen_not_sent", self.chosen_not_sent as i64),
