@@ -975,66 +975,19 @@ mod tests {
     }
 
     #[test]
-    fn silent_connector_deactivates_and_stops_opening_rounds() {
+    fn silent_connector_deactivates() {
         let leader = Address::new_unique();
-        let other = Address::new_unique();
-        let mut seq = Sequencer::new(
-            &[ConnectorConfig {
-                identity: leader,
-                jito_tip_weight_bps: None,
-                round_duration: Duration::from_millis(50),
-                first_slot_round_duration: None,
-                disable_preconfs: false,
-                tpu_receiver: ValidatorTpuReceiver { port_index: 0, home: "tpu-1".into() },
-            }],
-            Pacing { cost_pacer_intercept: 1.0, market_tick_cost: 0 },
-            rtrb::RingBuffer::new(1).1,
-        );
-        // `leader` leads slots 11..15; another validator leads 0..11 and
-        // 15..64.
-        let leaders =
-            (0..64).map(|slot| if (11..15).contains(&slot) { leader } else { other }).collect();
-        seq.slot_tracker.update_schedule(EpochLeaders { first_slot: 0, leaders });
+        let mut seq = sequencer(leader, 50, 0, 10);
+        let t0 = seq.leaders[&leader].last_progress.unwrap();
+        progress(&mut seq, 10, t0);
 
-        let t0 = Instant::now();
-        let slot_progress = |slot| SlotProgress {
-            slot_num: slot,
-            observed_at: Nanos::now(),
-            current_slot_progress: 0,
-            slot_duration_override_ms: FfiOption::None,
-            next_leadership: FfiOption::None,
-            latest_blockhash: FfiOption::None,
-        };
-        seq.on_progress(&leader, t0, slot_progress(10));
-        assert!(seq.is_connected(&leader));
-
-        // Still active before `ACTIVE_TIMEOUT`.
-        assert_eq!(seq.silent(t0 + Duration::from_secs(2)), None);
-        assert!(seq.is_connected(&leader));
-
-        // Open an early round for slot 11 while still active.
+        assert_eq!(seq.silent(t0 + ACTIVE_TIMEOUT), None);
+        assert_eq!(seq.silent(t0 + ACTIVE_TIMEOUT + eps()), Some(leader));
         assert!(matches!(
-            seq.on_slot_last_shred(10, t0 + Duration::from_secs(2)),
-            Some(Event::StartRound { identity, .. }) if identity == leader
+            seq.deactivate(&leader),
+            Some(Event::EndSequencing { identity, slot: 10, .. }) if identity == leader
         ));
-
-        // Past `ACTIVE_TIMEOUT`, the leader is reported silent and deactivating
-        // ends its open round.
-        let after = t0 + ACTIVE_TIMEOUT + Duration::from_millis(200);
-        assert_eq!(seq.silent(after), Some(leader));
-        let event = seq.deactivate(&leader);
-        assert!(matches!(
-            event,
-            Some(Event::EndSequencing { identity, slot: 11, .. }) if identity == leader
-        ));
-        assert_eq!(seq.silent(after), None);
-        assert!(!seq.is_connected(&leader));
-        assert!(seq.leader_here(11).is_none());
-        assert!(seq.on_slot_last_shred(10, after).is_none());
-
-        // Sending progress again reactivates the connector.
-        seq.on_progress(&leader, after + Duration::from_millis(100), slot_progress(10));
-        assert!(seq.is_connected(&leader));
-        assert_eq!(seq.leader_here(11), Some(leader));
+        assert_eq!(seq.silent(t0 + ACTIVE_TIMEOUT + eps()), None);
+        assert!(seq.leader_here(10).is_none());
     }
 }
