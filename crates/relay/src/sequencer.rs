@@ -166,6 +166,9 @@ const LEADER_WINDOW_SLOTS: u64 = 4;
 /// A connector that sent no progress for this long, several slots, sends it
 /// to another relay: it is no longer active here.
 const ACTIVE_TIMEOUT: Nanos = Nanos::from_secs(3);
+/// The same while its flow is down, when it moves if another relay is ready.
+/// Several slots, since with no other relay it stays and sends progress here.
+const NO_FLOW_ACTIVE_TIMEOUT: Nanos = Nanos::from_secs(1);
 /// How late past its window's grid a leader's slot may be reported before we
 /// take the report as the slot's start.
 const MAX_LATE_SLOT_REPORT: Nanos = Nanos::from_millis(30);
@@ -274,11 +277,13 @@ impl Sequencer {
         self.leaders.get(identity).is_some_and(|leader| leader.last_progress.is_some())
     }
 
-    /// `identity` is active here, but sent no progress for `ACTIVE_TIMEOUT`.
-    pub(crate) fn is_silent(&self, identity: &Address, now: Instant) -> bool {
+    /// `identity` is active here, but sent no progress for `ACTIVE_TIMEOUT`, or
+    /// `NO_FLOW_ACTIVE_TIMEOUT` without a flow.
+    pub(crate) fn is_silent(&self, identity: &Address, has_flow: bool, now: Instant) -> bool {
+        let timeout = if has_flow { ACTIVE_TIMEOUT } else { NO_FLOW_ACTIVE_TIMEOUT };
         self.leaders[identity]
             .last_progress
-            .is_some_and(|last| ACTIVE_TIMEOUT < Nanos::from(now.saturating_sub(last)))
+            .is_some_and(|last| timeout < Nanos::from(now.saturating_sub(last)))
     }
 
     pub(crate) fn srtt(&self, identity: &Address) -> Option<Duration> {
@@ -838,12 +843,12 @@ mod tests {
         let mut seq = sequencer(leader, 40, 0, 10);
         seq.leaders.get_mut(&leader).unwrap().last_progress = Some(t0);
         let timeout = t0 + Duration::from(ACTIVE_TIMEOUT);
-        assert!(!seq.is_silent(&leader, timeout));
-        assert!(seq.is_silent(&leader, timeout + eps() * 10u64));
+        assert!(!seq.is_silent(&leader, true, timeout));
+        assert!(seq.is_silent(&leader, true, timeout + eps() * 10u64));
 
         // Another connector's progress still moves the slot.
         assert!(seq.deactivate(&leader).is_none());
-        assert!(!seq.is_silent(&leader, timeout + eps() * 10u64));
+        assert!(!seq.is_silent(&leader, true, timeout + eps() * 10u64));
         assert!(progress(&mut seq, 8, t0).is_none());
         assert!(seq.on_slot_last_shred(8, t0).is_none());
         assert!(seq.is_idle());

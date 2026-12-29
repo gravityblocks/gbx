@@ -679,9 +679,11 @@ impl State {
     /// only its progress stops.
     pub(crate) fn deactivate_silent_connectors(&mut self, now: Instant) {
         for idx in 0..self.connectors.infos.len() {
-            let identity = self.connectors.infos[idx].expected_identity;
-            if self.sequencer.is_silent(&identity, now) {
-                info!(%identity, "connector sends no progress; no longer active here");
+            let info = &self.connectors.infos[idx];
+            let identity = info.expected_identity;
+            let has_flow = info.flow_token.is_some();
+            if self.sequencer.is_silent(&identity, has_flow, now) {
+                info!(%identity, flow = has_flow, "connector sends no progress; no longer active here");
                 self.deactivate(&identity);
             }
         }
@@ -1072,5 +1074,28 @@ mod tests {
         relay.tick_jito();
         relay.wait(200);
         assert_eq!(sorted(relay.progress(20)), all);
+    }
+
+    #[test]
+    fn a_silent_connector_deactivates_sooner_without_a_flow() {
+        let flow = Token(SESSION.0 + 1);
+        let mut relay = Relay::new();
+        let is_active = |relay: &Relay| relay.tile.state.sequencer.is_connected(&relay.identity);
+        relay.tile.state.connectors.join_flow(flow, 0);
+        relay.progress(1);
+        relay.wait(1_100);
+        assert!(is_active(&relay));
+
+        // It stays while it sends progress.
+        relay.progress(2);
+        assert!(relay.tile.state.connectors.end_session(flow).is_none());
+        relay.wait(900);
+        assert!(is_active(&relay));
+        relay.progress(3);
+        relay.wait(900);
+        assert!(is_active(&relay));
+
+        relay.wait(200);
+        assert!(!is_active(&relay));
     }
 }
