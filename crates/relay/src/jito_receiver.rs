@@ -190,6 +190,13 @@ impl JitoReceiver {
         self.validators.push(Validator { identity, session: None, logins });
     }
 
+    /// Connector `idx` may have returned to the session it was active in.
+    pub(crate) fn on_returned(&self, idx: usize, connectors: &mut Connectors) {
+        if self.validators[idx].session.is_some() {
+            connectors.queue_to(idx, RelayToConnector::BlockEngineSubscriptions(true));
+        }
+    }
+
     pub(crate) fn tick(
         &mut self,
         client: &mut GrpcClient,
