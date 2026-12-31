@@ -37,11 +37,13 @@ pub struct ConnectorConfig {
     #[serde(default)]
     pub disable_preconfs: bool,
     /// The relay has the connector advertise a receiver as this validator's
-    /// TPU and TPU-forwards.
+    /// TPU and TPU-forwards. Unset, no receiver serves it and the validator
+    /// keeps its own TPU.
     // TODO: a mode that keeps the port and attribution but sends the
     // connector no TPU address, for validators that advertise their own TPU
     // in front of a receiver.
-    pub tpu_receiver: ValidatorTpuReceiver,
+    #[serde(default)]
+    pub tpu_receiver: Option<ValidatorTpuReceiver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -142,16 +144,16 @@ impl Registry {
                 validator.jito_tip_weight_bps.is_none_or(|weight| weight <= 10_000),
                 "validator {identity}: jito_tip_weight_bps exceeds 10000"
             );
-            let tpu = &validator.tpu_receiver;
+            let Some(tpu) = &validator.tpu_receiver else { continue };
             let port_index = tpu.port_index;
             anyhow::ensure!(
                 port_index < MAX_TPU_RECEIVER_PORTS,
                 "validator {identity}: port_index must be under {MAX_TPU_RECEIVER_PORTS}"
             );
             anyhow::ensure!(
-                self.validators[..index]
-                    .iter()
-                    .all(|other| other.tpu_receiver.port_index != port_index),
+                self.validators[..index].iter().all(|other| {
+                    other.tpu_receiver.as_ref().is_none_or(|other| other.port_index != port_index)
+                }),
                 "validator {identity}: port_index {port_index} is taken"
             );
             anyhow::ensure!(
