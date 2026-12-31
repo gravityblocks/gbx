@@ -208,7 +208,8 @@ services:
   does a fresh handshake.
 - **Identity mismatch**: the connector exits with `AGAVE_IDENTITY_MISMATCH`.
 - **Failsafe**: if a sequencing leader slot ends without a valid schedule from
-  the relay, the connector keeps running until the leadership ends, then writes
+  the relay for the orders sent to it, and no later slot of the leadership gets
+  one, the connector keeps running until the leadership ends, then writes
   `<ledger_path>/gravity-admin/failsafe.json` and panics. While that file
   exists, a restarted connector does not attach to the validator, so Agave
   keeps using its own scheduler. The failsafe does not expire automatically;
