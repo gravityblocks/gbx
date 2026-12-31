@@ -10,6 +10,7 @@ mod jito_protos;
 pub mod metrics;
 mod network;
 mod progress;
+mod schedule_check;
 mod stats;
 mod udp_telemetry;
 mod worker_to_pack;

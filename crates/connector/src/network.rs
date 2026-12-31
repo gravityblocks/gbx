@@ -50,6 +50,7 @@ use crate::{
     jito_protos::{block_engine::SubscribePacketsResponse, packet::Packet},
     metrics,
     progress::ConnectorProgressTracker,
+    schedule_check::SentOrders,
     set_shred_receiver_addresses, set_shred_retransmit_receiver_addresses,
     udp_telemetry::{FLOW_GROUP_NAME, UdpFlowStats},
 };
@@ -162,7 +163,7 @@ impl PendingRelayMessage {
 pub struct NetworkTile {
     relay_conn: RelayConnection,
     relay_outbox: VecDeque<PendingRelayMessage>,
-    has_sent_orders: bool,
+    sent_orders: Option<SentOrders>,
     block_engine_rx: rtrb::Consumer<BlockEngineReceiverMsg>,
     block_engine_dedup_epoch: Arc<AtomicU64>,
     disconnected_since: Option<Instant>,
@@ -210,7 +211,7 @@ impl NetworkTile {
         Self {
             relay_conn,
             relay_outbox: VecDeque::with_capacity(1024),
-            has_sent_orders: false,
+            sent_orders: None,
             block_engine_rx,
             block_engine_dedup_epoch,
             disconnected_since: None,
@@ -481,9 +482,9 @@ impl NetworkTile {
         self.relay_outbox.push_back(PendingRelayMessage::ExecutionResult(*result));
     }
 
-    /// Whether any orders were flushed to the relay since the last call.
-    pub(crate) fn take_has_sent_orders(&mut self) -> bool {
-        std::mem::take(&mut self.has_sent_orders)
+    /// The orders flushed to the relay since the last call.
+    pub(crate) fn take_sent_orders(&mut self) -> Option<SentOrders> {
+        self.sent_orders.take()
     }
 
     pub(crate) fn flush_relay(&mut self, allocator: &Allocator) {
@@ -507,14 +508,11 @@ impl NetworkTile {
                     .map(|message| message.wire(allocator, sent_at)),
             );
             for message in self.relay_outbox.drain(..batch_len) {
-                if !self.has_sent_orders &&
-                    matches!(
-                        message,
-                        PendingRelayMessage::Transaction { .. } |
-                            PendingRelayMessage::Bundle { .. }
-                    )
-                {
-                    self.has_sent_orders = true;
+                if matches!(
+                    message,
+                    PendingRelayMessage::Transaction { .. } | PendingRelayMessage::Bundle { .. }
+                ) {
+                    SentOrders::record(&mut self.sent_orders, sent_at);
                 }
                 message.release(allocator);
             }

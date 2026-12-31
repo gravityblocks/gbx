@@ -41,6 +41,7 @@ use crate::{
     metrics,
     network::{NetworkTile, RelayEvent},
     progress::ConnectorProgressTracker,
+    schedule_check::ScheduleCheck,
     stats::{Lap, LoopStats},
     worker_to_pack::{BatchId, ExecutionMsg},
 };
@@ -137,9 +138,8 @@ pub struct ConnectorTile<'a> {
     client_variant: ClientVariant,
     last_progress: Instant,
     valid_schedule: usize,
-    /// A sequencing slot this leadership got no valid schedule and no later
-    /// slot has scheduled since; failsafe at the end of the leadership.
-    missed_schedule: bool,
+    /// Failsafe if the leadership ends on a missed schedule.
+    schedule_check: ScheduleCheck,
 
     dag: Dag,
     pending_scheduled: FxHashMap<BatchId, PendingBatch>,
@@ -191,7 +191,7 @@ impl<'a> ConnectorTile<'a> {
             client_variant,
             last_progress: Instant::now(),
             valid_schedule: 0,
-            missed_schedule: false,
+            schedule_check: ScheduleCheck::default(),
 
             dag: Dag::new(),
             pending_scheduled: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
@@ -510,13 +510,15 @@ impl<'a> ConnectorTile<'a> {
 
             // We don't perform 0-scheduled check both if we've just moved
             // backwards, and also if we've just moved forwards
-            // after moving backwards. A slot with no forwarded orders has
-            // nothing to schedule, so it is not a failure.
-            let has_sent_orders = self.network.take_has_sent_orders();
-            if agave_progress.current_slot > self.last_slot_seen &&
-                self.slot_info.leader_state == LeaderState::Sequencing &&
-                self.valid_schedule == 0 &&
-                has_sent_orders
+            // after moving backwards.
+            let sent_orders = self.network.take_sent_orders();
+            if self.slot_info.leader_state == LeaderState::Sequencing &&
+                (self.last_slot_seen < agave_progress.current_slot || 0 < self.valid_schedule) &&
+                self.schedule_check.end_slot(
+                    self.slot_info.expected_end,
+                    sent_orders,
+                    self.valid_schedule,
+                )
             {
                 // was supposed to be sequencing but did not receive anything.
                 // Leadership is lost anyway, so keep going until it ends.
@@ -524,14 +526,6 @@ impl<'a> ConnectorTile<'a> {
                     slot = self.slot_info.current_slot,
                     "nothing scheduled for slot, triggering failsafe at end of leadership unless a later slot schedules!"
                 );
-                self.missed_schedule = true;
-            }
-            // A later slot scheduled after the empty one, so no failsafe.
-            if self.missed_schedule &&
-                self.slot_info.leader_state == LeaderState::Sequencing &&
-                self.valid_schedule > 0
-            {
-                self.missed_schedule = false;
             }
 
             if !slot_num_backwards && self.pending_jito.take().is_some() {
@@ -560,19 +554,26 @@ impl<'a> ConnectorTile<'a> {
                 );
             }
 
-            if self.missed_schedule && self.slot_info.leader_state != LeaderState::Sequencing {
-                self.missed_schedule = false;
-                let msg = format!(
-                    "leadership ended at slot {} with unscheduled slots, triggering failsafe and exiting!",
-                    self.slot_info.current_slot
-                );
-                error!("{msg}");
+            if self.slot_info.leader_state != LeaderState::Sequencing {
+                let has_late_order = self.schedule_check.has_carried_order;
+                if self.schedule_check.end_leadership() {
+                    let msg = format!(
+                        "leadership ended at slot {} with unscheduled slots, triggering failsafe and exiting!",
+                        self.slot_info.current_slot
+                    );
+                    error!("{msg}");
 
-                #[cfg(not(feature = "test_validator"))]
-                {
-                    use crate::Failsafe;
-                    Failsafe::write_no_schedule();
-                    panic!("{msg}");
+                    #[cfg(not(feature = "test_validator"))]
+                    {
+                        use crate::Failsafe;
+                        Failsafe::write_no_schedule();
+                        panic!("{msg}");
+                    }
+                } else if has_late_order {
+                    warn!(
+                        slot = prev_slot,
+                        "leadership ended with a late order unscheduled, not counting it towards the failsafe"
+                    );
                 }
             }
 
