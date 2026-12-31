@@ -555,6 +555,15 @@ impl<'a> ConnectorTile<'a> {
             }
 
             if self.slot_info.leader_state != LeaderState::Sequencing &&
+                self.schedule_check.has_carried_order
+            {
+                warn!(
+                    slot = prev_slot,
+                    "leadership ended with a late order unscheduled, not counting it towards the failsafe"
+                );
+            }
+
+            if self.slot_info.leader_state != LeaderState::Sequencing &&
                 self.schedule_check.end_leadership()
             {
                 let msg = format!(

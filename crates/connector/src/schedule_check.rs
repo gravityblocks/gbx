@@ -23,7 +23,7 @@ impl SentOrders {
 pub(crate) struct ScheduleCheck {
     /// The previous slot scheduled nothing and sent an order too late for its
     /// last round, so the current slot must schedule it.
-    has_carried_order: bool,
+    pub(crate) has_carried_order: bool,
     /// A slot missed its schedule and no later slot has scheduled since.
     has_missed: bool,
 }
@@ -94,7 +94,9 @@ mod tests {
         assert!(!end_slot(&mut check, &[177, 188], 0));
         assert!(!end_slot(&mut check, &[], 2));
         assert!(!end_slot(&mut check, &[250], 0));
+        assert!(check.has_carried_order);
         assert!(!check.end_leadership());
+        assert!(!check.has_carried_order);
 
         // Nor does it count towards the next leadership.
         assert!(!end_slot(&mut check, &[], 0));

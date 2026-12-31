@@ -214,7 +214,8 @@ services:
   exists, a restarted connector does not attach to the validator, so Agave
   keeps using its own scheduler. The failsafe does not expire automatically;
   the connector waits until the relay explicitly clears it. The
-  `gravity_connector_failsafe_active` metric is `1` during this time.
+  `gravity_connector_failsafe_active` metric is `1` during this time. Orders
+  sent too late for the leadership's last slot only log a warning.
 
 Relays: use `tcp://host:port` in `relay_addrs`, and list every endpoint of a
 region for redundancy. The connector reaches each relay over both TCP and UDP
