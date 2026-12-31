@@ -4,7 +4,7 @@ name = "gbx-relay"
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-version = "0.1.5"
+version = "0.1.7"
 
 [dependencies]
 axum.workspace = true
@@ -48,6 +48,9 @@ tokio.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 wincode.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
