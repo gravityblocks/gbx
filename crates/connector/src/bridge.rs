@@ -554,29 +554,26 @@ impl<'a> ConnectorTile<'a> {
                 );
             }
 
-            if self.slot_info.leader_state != LeaderState::Sequencing &&
-                self.schedule_check.has_carried_order
-            {
-                warn!(
-                    slot = prev_slot,
-                    "leadership ended with a late order unscheduled, not counting it towards the failsafe"
-                );
-            }
+            if self.slot_info.leader_state != LeaderState::Sequencing {
+                let has_late_order = self.schedule_check.has_carried_order;
+                if self.schedule_check.end_leadership() {
+                    let msg = format!(
+                        "leadership ended at slot {} with unscheduled slots, triggering failsafe and exiting!",
+                        self.slot_info.current_slot
+                    );
+                    error!("{msg}");
 
-            if self.slot_info.leader_state != LeaderState::Sequencing &&
-                self.schedule_check.end_leadership()
-            {
-                let msg = format!(
-                    "leadership ended at slot {} with unscheduled slots, triggering failsafe and exiting!",
-                    self.slot_info.current_slot
-                );
-                error!("{msg}");
-
-                #[cfg(not(feature = "test_validator"))]
-                {
-                    use crate::Failsafe;
-                    Failsafe::write_no_schedule();
-                    panic!("{msg}");
+                    #[cfg(not(feature = "test_validator"))]
+                    {
+                        use crate::Failsafe;
+                        Failsafe::write_no_schedule();
+                        panic!("{msg}");
+                    }
+                } else if has_late_order {
+                    warn!(
+                        slot = prev_slot,
+                        "leadership ended with a late order unscheduled, not counting it towards the failsafe"
+                    );
                 }
             }
 
