@@ -73,7 +73,6 @@ mod tests {
 
     #[test]
     fn a_late_order_is_the_next_slots_to_schedule() {
-        // Slots 482748294 and 482748295 on testnet.
         let mut check = ScheduleCheck::default();
         assert!(!end_slot(&mut check, &[176], 0));
         assert!(!end_slot(&mut check, &[], 1));
@@ -87,8 +86,7 @@ mod tests {
 
     #[test]
     fn a_late_order_in_the_last_slot_is_no_miss() {
-        // Slots 482759780 to 482759783 on testnet. The last slot runs past its
-        // expected end.
+        // The last slot runs past its expected end.
         let mut check = ScheduleCheck::default();
         assert!(!end_slot(&mut check, &[86], 3));
         assert!(!end_slot(&mut check, &[177, 188], 0));
